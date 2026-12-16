@@ -210,15 +210,23 @@ def get_fx_impact_on_revenue(
     grouped["fx_effect_usd"] = grouped["revenue_usd_actual"] - grouped["revenue_usd_at_base_rates"]
     grouped["fx_effect_pct"] = safe_ratio(grouped["fx_effect_usd"], grouped["revenue_usd_at_base_rates"]) * 100
 
+    # Toplamlar yalnızca baz kuru bulunan para birimleri üzerinden hesaplanır; aksi halde fiili ciro
+    # toplamı bu para birimlerini içerip baz kurlu toplam içermez ve aradaki fark kur etkisi sanılır.
+    has_base = grouped["base_rate"].notna()
+    comparable = grouped[has_base]
     notes = []
-    if grouped["base_rate"].isna().any():
-        missing_currencies = grouped.loc[grouped["base_rate"].isna(), "currency"].tolist()
-        notes.append(f"Baz dönemde kuru bulunmayan para birimleri: {', '.join(missing_currencies)}")
     totals = {
-        "revenue_usd_actual": grouped["revenue_usd_actual"].sum(),
-        "revenue_usd_at_base_rates": grouped["revenue_usd_at_base_rates"].sum(),
-        "fx_effect_usd": grouped["fx_effect_usd"].sum(),
+        "revenue_usd_actual": comparable["revenue_usd_actual"].sum(),
+        "revenue_usd_at_base_rates": comparable["revenue_usd_at_base_rates"].sum(),
+        "fx_effect_usd": comparable["fx_effect_usd"].sum(),
     }
+    if not has_base.all():
+        missing_currencies = grouped.loc[~has_base, "currency"].tolist()
+        totals["revenue_usd_without_base_rate"] = grouped.loc[~has_base, "revenue_usd_actual"].sum()
+        notes.append(
+            "Baz dönemde kuru bulunmayan para birimleri toplamlara dahil edilmedi: "
+            + ", ".join(missing_currencies)
+        )
     return envelope(
         {"totals": totals, "rows": records(grouped.sort_values("fx_effect_usd"), None)},
         period=f"{start_date} → {end_date}",
