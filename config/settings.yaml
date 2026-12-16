@@ -1,0 +1,70 @@
+# =====================================================================
+#  İhracat Satış Zekâsı — genel ayarlar
+#  Göreli yollar proje köküne (config/ dizininin bir üstüne) göre çözülür.
+#  data_dir ve reports_dir, CLI'da --data-dir / --reports-dir ile
+#  geçersiz kılınabilir.
+# =====================================================================
+
+company:
+  name: "Örnek İhracat A.Ş."
+  home_country: "Türkiye"
+  base_currency: "USD"          # Raporlama para birimi (veri setindeki *_usd sütunları)
+  local_currency: "TRY"         # Maliyetlerin büyük kısmının oluştuğu yerel para birimi
+  industry: "Endüstriyel ürün imalatı ve ihracatı"
+  fiscal_year_start_month: 1
+
+# Ajanların rapor dili
+language: "Türkçe"
+
+data_dir: "./data"          # Şirket veri dosyaları (CSV / Parquet / Excel)
+reports_dir: "./reports"    # Üretilen raporlar ve çalıştırma kayıtları
+log_level: "INFO"
+
+# ---------------------------------------------------------------------
+#  Claude model ayarları
+# ---------------------------------------------------------------------
+llm:
+  default_model: "claude-opus-5-5"
+  # low | medium | high | xhigh | max  — düşünme derinliği ve token harcaması
+  default_effort: "medium"
+  max_tokens: 64000
+  # Güvenlik sınıflandırıcısı bir isteği reddederse sunucu tarafında
+  # önerilen yedek modele otomatik geçiş (server-side fallback).
+  refusal_fallback: true
+  # Sistem istemi + araç tanımları + konuşma geçmişi için prompt caching
+  prompt_caching: true
+  request_timeout_seconds: 600
+  max_retries: 3
+
+# ---------------------------------------------------------------------
+#  Orkestratör (planlayıcı) ayarları
+# ---------------------------------------------------------------------
+orchestrator:
+  model: null                   # null → llm.default_model
+  effort: "high"
+  max_parallel_agents: 4        # Aynı anda çalışabilecek ajan sayısı
+  default_lookback_months: 12   # Tarih verilmezse son N tam ay analiz edilir
+
+# ---------------------------------------------------------------------
+#  Ajan varsayılanları ve ajan bazlı geçersiz kılmalar
+# ---------------------------------------------------------------------
+agent_defaults:
+  max_tool_iterations: 20       # Bir ajanın en fazla model↔araç tur sayısı
+  max_tool_result_chars: 60000  # Tek bir araç sonucunun modele aktarılan azami uzunluğu
+
+agents:
+  sales_forecast:
+    effort: "high"
+  scenario_simulation:
+    effort: "high"
+  pricing_strategy:
+    effort: "high"
+  executive_summary:
+    effort: "high"
+    max_tool_iterations: 10
+  # Örnek: bir ajanı devre dışı bırakmak veya farklı model kullanmak
+  # export_incentives:
+  #   enabled: false
+  # logistics_cost:
+  #   model: "claude-sonnet-5-5"
+  #   effort: "medium"

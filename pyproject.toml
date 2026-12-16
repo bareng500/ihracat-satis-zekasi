@@ -1,0 +1,45 @@
+[build-system]
+requires = ["hatchling>=1.21"]
+build-backend = "hatchling.build"
+
+[project]
+name = "export-sales-intelligence"
+version = "0.1.0"
+description = "İhracat firmaları için satış, tahmin ve kârlılık analizi yapan çoklu yapay zekâ ajanı platformu (Claude + MCP)."
+readme = "README.md"
+requires-python = ">=3.10"
+keywords = ["ai-agents", "multi-agent", "claude", "mcp", "export", "sales-analytics", "forecasting", "profitability"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Operating System :: OS Independent",
+    "Intended Audience :: Financial and Insurance Industry",
+    "Topic :: Office/Business :: Financial :: Spreadsheet",
+]
+dependencies = [
+    "anthropic>=1.14",
+    "mcp>=1.10",
+    "pandas>=2.1",
+    "numpy>=1.26",
+    "statsmodels>=0.14",
+    "pyarrow>=14.0",
+    "openpyxl>=3.1",
+    "pydantic>=2.6",
+    "pyyaml>=6.0",
+    "jsonschema>=4.21",
+    "anyio>=4.3",
+    "typer>=0.12",
+    "rich>=13.7",
+]
+
+[project.scripts]
+export-intel = "export_intel.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/export_intel"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"

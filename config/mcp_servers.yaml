@@ -1,0 +1,84 @@
+# =====================================================================
+#  Ajanların bağlandığı özel MCP sunucuları
+#
+#  ${PYTHON}  → uygulamayı çalıştıran Python yorumlayıcısı
+#
+#  stdio sunucuları orkestratör tarafından alt süreç olarak başlatılır.
+#  pass_data_paths: true (varsayılan) olduğunda veri ve rapor dizinleri
+#  sunucuya --data-dir / --reports-dir argümanları olarak eklenir.
+# =====================================================================
+
+servers:
+  erp:
+    description: "ERP — fatura satırları, ürün kataloğu, satış zaman serileri"
+    transport: stdio
+    command: "${PYTHON}"
+    args: ["-m", "export_intel.mcp_servers.erp_server"]
+
+  finance:
+    description: "Finans — ürün/müşteri marjları, maliyet yapısı, bütçe, alacaklar"
+    transport: stdio
+    command: "${PYTHON}"
+    args: ["-m", "export_intel.mcp_servers.finance_server"]
+
+  crm:
+    description: "CRM — müşteri ana verisi, RFM, satış hunisi, aktiviteler"
+    transport: stdio
+    command: "${PYTHON}"
+    args: ["-m", "export_intel.mcp_servers.crm_server"]
+
+  fx:
+    description: "Döviz — kurlar, volatilite, döviz pozisyonu, kur etkisi"
+    transport: stdio
+    command: "${PYTHON}"
+    args: ["-m", "export_intel.mcp_servers.fx_server"]
+
+  logistics:
+    description: "Lojistik — sevkiyatlar, navlun maliyetleri, hat performansı, teslim şekilleri"
+    transport: stdio
+    command: "${PYTHON}"
+    args: ["-m", "export_intel.mcp_servers.logistics_server"]
+
+  trade:
+    description: "Dış ticaret mevzuatı — GTİP, gümrük vergileri, STA'lar, kısıtlamalar, teşvikler"
+    transport: stdio
+    command: "${PYTHON}"
+    args: ["-m", "export_intel.mcp_servers.trade_regulation_server"]
+
+  market:
+    description: "Pazar istihbaratı — rakip fiyatları, pazar büyüklüğü, pazar payı, cazibe skoru"
+    transport: stdio
+    command: "${PYTHON}"
+    args: ["-m", "export_intel.mcp_servers.market_intel_server"]
+
+  inventory:
+    description: "Stok ve üretim — stok seviyeleri, stok gün sayısı, kapasite kullanımı"
+    transport: stdio
+    command: "${PYTHON}"
+    args: ["-m", "export_intel.mcp_servers.inventory_server"]
+
+  analytics:
+    description: "Analitik motoru — tahmin, mevsimsellik, anomali, esneklik, senaryo, yoğunlaşma"
+    transport: stdio
+    command: "${PYTHON}"
+    args: ["-m", "export_intel.mcp_servers.analytics_server"]
+
+  reports:
+    description: "Rapor arşivi — önceki analiz çalıştırmalarının raporları"
+    transport: stdio
+    command: "${PYTHON}"
+    args: ["-m", "export_intel.mcp_servers.report_store_server"]
+
+  # -------------------------------------------------------------------
+  #  Uzak (HTTP / streamable-http) bir MCP sunucusu örneği.
+  #  Sunucuyu ayrı bir makinede şu şekilde yayınlayabilirsiniz:
+  #    python -m export_intel.mcp_servers.erp_server \
+  #        --transport streamable-http --host 0.0.0.0 --port 8101 \
+  #        --data-dir /srv/export-data
+  # -------------------------------------------------------------------
+  # erp_remote:
+  #   description: "Merkezi ERP MCP sunucusu"
+  #   transport: http
+  #   url: "http://mcp.sirket.local:8101/mcp"
+  #   pass_data_paths: false
+  #   enabled: false

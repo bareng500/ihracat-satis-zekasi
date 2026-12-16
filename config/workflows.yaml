@@ -1,0 +1,105 @@
+# =====================================================================
+#  Hazır analiz iş akışları
+#
+#  steps       → çalıştırılacak ajanlar (bağımlılıklara göre otomatik sıralanır,
+#                bağımsız olanlar paralel çalışır)
+#  task        → (isteğe bağlı) ajanın varsayılan görevini bu iş akışına özel
+#                bir görevle değiştirir
+#  synthesizer → tüm ajan raporlarını birleştiren sentez ajanı (null: sentez yok)
+# =====================================================================
+
+workflows:
+  monthly_review:
+    title: "Aylık Performans Değerlendirmesi"
+    description: "Satış performansı, ürün ve müşteri kârlılığı, pazar görünümü, alacak riski ve anomaliler."
+    steps:
+      - agent: sales_performance
+      - agent: product_profitability
+      - agent: customer_profitability
+      - agent: market_country
+      - agent: credit_risk
+      - agent: anomaly_detection
+    synthesizer: executive_summary
+
+  quarterly_forecast:
+    title: "Çeyreklik Tahmin ve Planlama"
+    description: "Talep/mevsimsellik, satış tahmini, stok-kapasite planı ve senaryo analizi."
+    steps:
+      - agent: demand_seasonality
+      - agent: sales_forecast
+      - agent: inventory_supply
+      - agent: currency_risk
+      - agent: scenario_simulation
+    synthesizer: executive_summary
+
+  profitability_deep_dive:
+    title: "Kârlılık Derin Analizi"
+    description: "Ürün ve müşteri kârlılığı, fiyatlandırma, rakip fiyatları, lojistik ve kur etkisi."
+    steps:
+      - agent: product_profitability
+      - agent: customer_profitability
+      - agent: competitor_intelligence
+      - agent: pricing_strategy
+      - agent: logistics_cost
+      - agent: currency_risk
+    synthesizer: executive_summary
+
+  market_expansion:
+    title: "Pazar Genişleme Stratejisi"
+    description: "Pazar cazibesi, rakipler, mevzuat, teşvikler ve büyüme fırsatları."
+    steps:
+      - agent: market_country
+      - agent: competitor_intelligence
+      - agent: trade_compliance
+      - agent: export_incentives
+      - agent: customer_segmentation
+      - agent: growth_opportunity
+    synthesizer: executive_summary
+
+  risk_assessment:
+    title: "Risk Değerlendirmesi"
+    description: "Kur, alacak, müşteri kaybı, mevzuat ve operasyonel anomali riskleri."
+    steps:
+      - agent: currency_risk
+      - agent: credit_risk
+      - agent: customer_segmentation
+      - agent: churn_retention
+      - agent: trade_compliance
+      - agent: anomaly_detection
+    synthesizer: executive_summary
+
+  customer_360:
+    title: "Müşteri 360° Analizi"
+    description: "Segmentasyon, müşteri kârlılığı, kayıp riski, kredi riski ve çapraz satış fırsatları."
+    steps:
+      - agent: customer_segmentation
+      - agent: customer_profitability
+      - agent: churn_retention
+      - agent: credit_risk
+      - agent: growth_opportunity
+    synthesizer: executive_summary
+
+  full_analysis:
+    title: "Kapsamlı İhracat Analizi"
+    description: "19 uzman ajanın tamamı + yönetici sentezi."
+    steps:
+      - agent: sales_performance
+      - agent: demand_seasonality
+      - agent: sales_forecast
+      - agent: product_profitability
+      - agent: customer_profitability
+      - agent: customer_segmentation
+      - agent: market_country
+      - agent: competitor_intelligence
+      - agent: pricing_strategy
+      - agent: currency_risk
+      - agent: logistics_cost
+      - agent: trade_compliance
+      - agent: inventory_supply
+      - agent: credit_risk
+      - agent: churn_retention
+      - agent: anomaly_detection
+      - agent: export_incentives
+      - agent: growth_opportunity
+      - agent: scenario_simulation
+    synthesizer: executive_summary

@@ -1,0 +1,206 @@
+"""MCP sunucuları için ortak yardımcılar: başlatma, JSON dönüşümü, gruplama boyutları."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import math
+from collections.abc import Iterable
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+from mcp.server.fastmcp import FastMCP
+
+from export_intel.data.filters import apply_sales_filters, as_list, filter_dates, filter_values
+from export_intel.data.metrics import margin_table, pct_change, safe_ratio, sales_with_costs, summarize_sales
+from export_intel.data.store import DataStore, configure_store, get_store
+
+__all__ = [
+    "DEFAULT_LIMIT",
+    "PERIOD_FREQUENCIES",
+    "SALES_DIMENSIONS",
+    "add_period",
+    "apply_sales_filters",
+    "as_list",
+    "clean",
+    "envelope",
+    "filter_dates",
+    "filter_values",
+    "margin_table",
+    "pct_change",
+    "records",
+    "reports_dir",
+    "resolve_dimensions",
+    "run_server",
+    "safe_ratio",
+    "sales_with_costs",
+    "store",
+    "summarize_sales",
+]
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_LIMIT = 200
+MAX_LIMIT = 2000
+
+PERIOD_FREQUENCIES: dict[str, str] = {"day": "D", "week": "W", "month": "M", "quarter": "Q", "year": "Y"}
+
+#: Satış verisinde gruplanabilecek boyutlar → sütun adları.
+SALES_DIMENSIONS: dict[str, str] = {
+    "country": "country",
+    "region": "region",
+    "product": "product_id",
+    "product_id": "product_id",
+    "product_name": "product_name",
+    "product_category": "product_category",
+    "customer": "customer_id",
+    "customer_id": "customer_id",
+    "customer_name": "customer_name",
+    "segment": "segment",
+    "channel": "channel",
+    "sales_rep": "sales_rep",
+    "incoterm": "incoterm",
+    "currency": "currency",
+}
+
+_REPORTS_DIR = Path("reports")
+
+
+# ---------------------------------------------------------------------------
+# Başlatma
+# ---------------------------------------------------------------------------
+
+
+def store() -> DataStore:
+    return get_store()
+
+
+def reports_dir() -> Path:
+    return _REPORTS_DIR
+
+
+def run_server(mcp: FastMCP, argv: list[str] | None = None) -> None:
+    """Komut satırı argümanlarını okuyup MCP sunucusunu başlatır."""
+    global _REPORTS_DIR
+
+    parser = argparse.ArgumentParser(description=f"{mcp.name} MCP sunucusu")
+    parser.add_argument("--data-dir", default="data", help="Şirket veri dosyalarının dizini")
+    parser.add_argument("--reports-dir", default="reports", help="Rapor arşivi dizini")
+    parser.add_argument(
+        "--transport",
+        default="stdio",
+        choices=["stdio", "streamable-http", "sse"],
+        help="MCP taşıma katmanı",
+    )
+    parser.add_argument("--host", default="127.0.0.1", help="HTTP taşımada dinlenecek adres")
+    parser.add_argument("--port", type=int, default=8100, help="HTTP taşımada dinlenecek port")
+    parser.add_argument("--log-level", default="WARNING")
+    args, _unknown = parser.parse_known_args(argv)
+
+    # stdio taşımasında stdout protokol kanalıdır; günlükler stderr'e yazılır.
+    logging.basicConfig(level=args.log_level.upper(), format="%(asctime)s %(name)s %(levelname)s %(message)s")
+
+    configure_store(Path(args.data_dir).expanduser().resolve())
+    _REPORTS_DIR = Path(args.reports_dir).expanduser().resolve()
+
+    if args.transport != "stdio":
+        mcp.settings.host = args.host
+        mcp.settings.port = args.port
+    mcp.run(transport=args.transport)
+
+
+# ---------------------------------------------------------------------------
+# JSON dönüşümü
+# ---------------------------------------------------------------------------
+
+
+def clean(value: Any) -> Any:
+    """numpy/pandas değerlerini JSON uyumlu Python değerlerine dönüştürür."""
+    if value is None or value is pd.NaT:
+        return None
+    if isinstance(value, dict):
+        return {str(key): clean(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [clean(item) for item in value]
+    if isinstance(value, np.bool_):
+        return bool(value)
+    if isinstance(value, np.integer):
+        return int(value)
+    if isinstance(value, (np.floating, float)):
+        number = float(value)
+        return None if (math.isnan(number) or math.isinf(number)) else round(number, 4)
+    if isinstance(value, (pd.Timestamp, datetime, date)):
+        return value.isoformat()
+    if isinstance(value, pd.Period):
+        return str(value)
+    if value is pd.NA:
+        return None
+    return value
+
+
+def records(frame: pd.DataFrame, limit: int | None = DEFAULT_LIMIT) -> list[dict[str, Any]]:
+    """Veri çerçevesini JSON uyumlu kayıt listesine çevirir."""
+    if limit is not None:
+        frame = frame.head(max(0, min(int(limit), MAX_LIMIT)))
+    return json.loads(frame.to_json(orient="records", date_format="iso", double_precision=4, force_ascii=False))
+
+
+def envelope(data: Any, *, total_rows: int | None = None, notes: list[str] | None = None, **meta: Any) -> dict:
+    """Tüm araçların ortak yanıt biçimi: ``{"meta": {...}, "data": ...}``."""
+    header: dict[str, Any] = {key: value for key, value in meta.items() if value is not None}
+    if total_rows is not None:
+        header["total_rows"] = int(total_rows)
+    if isinstance(data, list):
+        header["returned_rows"] = len(data)
+        if total_rows is not None and total_rows > len(data):
+            header["truncated"] = True
+    if notes:
+        header["notes"] = notes
+    return clean({"meta": header, "data": data})
+
+
+# ---------------------------------------------------------------------------
+# Gruplama boyutları
+# ---------------------------------------------------------------------------
+
+
+def add_period(frame: pd.DataFrame, date_column: str, frequency: str = "month", name: str = "period") -> pd.DataFrame:
+    code = PERIOD_FREQUENCIES.get(frequency)
+    if code is None:
+        raise ValueError(f"Geçersiz periyot '{frequency}'. Seçenekler: {', '.join(PERIOD_FREQUENCIES)}")
+    frame = frame.copy()
+    frame[name] = frame[date_column].dt.to_period(code).astype(str)
+    return frame
+
+
+def resolve_dimensions(
+    frame: pd.DataFrame,
+    dimensions: Iterable[str] | str | None,
+    date_column: str,
+    allowed: dict[str, str] = SALES_DIMENSIONS,
+) -> tuple[pd.DataFrame, list[str]]:
+    """Boyut adlarını sütunlara çevirir; dönem boyutları (month, quarter, …) için sütun üretir."""
+    columns: list[str] = []
+    for dimension in as_list(dimensions):
+        if dimension in PERIOD_FREQUENCIES:
+            frame = add_period(frame, date_column, dimension, name=dimension)
+            columns.append(dimension)
+        elif dimension in allowed:
+            column = allowed[dimension]
+            if column not in frame.columns:
+                raise ValueError(f"'{dimension}' boyutu için veri sütunu bulunamadı: {column}")
+            columns.append(column)
+        else:
+            options = ", ".join(sorted({*allowed, *PERIOD_FREQUENCIES}))
+            raise ValueError(f"Geçersiz gruplama boyutu '{dimension}'. Seçenekler: {options}")
+    return frame, list(dict.fromkeys(columns))
+
+
+def sort_frame(frame: pd.DataFrame, sort_by: str | None, ascending: bool = False) -> pd.DataFrame:
+    if sort_by and sort_by in frame.columns:
+        return frame.sort_values(sort_by, ascending=ascending, na_position="last")
+    return frame

@@ -1,0 +1,169 @@
+"""Şirket veri tablolarını dosyalardan okuyan ve önbellekleyen veri deposu."""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from export_intel.data.schema import TABLES, TableSpec
+
+logger = logging.getLogger(__name__)
+
+SUPPORTED_EXTENSIONS = (".parquet", ".csv", ".xlsx")
+
+
+class DataNotAvailableError(LookupError):
+    """İstenen tablo veri dizininde bulunamadığında fırlatılır."""
+
+
+class DataSchemaError(ValueError):
+    """Tabloda zorunlu sütunlar eksik olduğunda fırlatılır."""
+
+
+class DataStore:
+    """Veri dizinindeki tabloları tembel yükleyen ve bellekte tutan depo."""
+
+    def __init__(self, data_dir: Path) -> None:
+        self.data_dir = Path(data_dir)
+        self._cache: dict[str, pd.DataFrame] = {}
+        self._enriched_sales: pd.DataFrame | None = None
+
+    # ------------------------------------------------------------------ dosyalar
+
+    def path_for(self, name: str) -> Path | None:
+        spec = self._spec(name)
+        for extension in SUPPORTED_EXTENSIONS:
+            candidate = self.data_dir / f"{spec.file_stem}{extension}"
+            if candidate.exists():
+                return candidate
+        return None
+
+    def has(self, name: str) -> bool:
+        return name in self._cache or self.path_for(name) is not None
+
+    def available_tables(self) -> dict[str, str | None]:
+        return {name: (str(path) if (path := self.path_for(name)) else None) for name in TABLES}
+
+    # ------------------------------------------------------------------ okuma
+
+    def table(self, name: str) -> pd.DataFrame:
+        """Tabloyu döndürür. Dönen çerçeve üzerinde yeni sütun eklemek önbelleği etkilemez."""
+        if name not in self._cache:
+            self._cache[name] = self._load(name)
+        return self._cache[name].copy(deep=False)
+
+    def sales(self) -> pd.DataFrame:
+        """Ürün ve müşteri nitelikleriyle zenginleştirilmiş satış tablosu."""
+        if self._enriched_sales is None:
+            self._enriched_sales = self._build_enriched_sales()
+        return self._enriched_sales.copy(deep=False)
+
+    def _spec(self, name: str) -> TableSpec:
+        try:
+            return TABLES[name]
+        except KeyError as exc:
+            raise KeyError(f"Bilinmeyen tablo: {name}. Tanımlı tablolar: {', '.join(TABLES)}") from exc
+
+    def _load(self, name: str) -> pd.DataFrame:
+        spec = self._spec(name)
+        path = self.path_for(name)
+        if path is None:
+            raise DataNotAvailableError(
+                f"'{name}' tablosu bulunamadı. Beklenen dosya: "
+                f"{self.data_dir / spec.file_stem}(.parquet|.csv|.xlsx)"
+            )
+
+        logger.info("Tablo yükleniyor: %s (%s)", name, path)
+        if path.suffix == ".parquet":
+            frame = pd.read_parquet(path)
+        elif path.suffix == ".csv":
+            frame = pd.read_csv(path, encoding="utf-8-sig", low_memory=False)
+        else:
+            frame = pd.read_excel(path)
+
+        frame.columns = [str(column).strip() for column in frame.columns]
+        missing = [column for column in spec.required_columns if column not in frame.columns]
+        if missing:
+            raise DataSchemaError(f"'{name}' tablosunda zorunlu sütunlar eksik: {', '.join(missing)} ({path})")
+
+        for column in spec.date_columns:
+            if column in frame.columns:
+                frame[column] = pd.to_datetime(frame[column], errors="coerce")
+        for column in spec.period_columns:
+            if column in frame.columns:
+                frame[column] = (
+                    pd.to_datetime(frame[column].astype(str), errors="coerce").dt.to_period("M").astype(str)
+                )
+        for column in spec.id_columns:
+            if column in frame.columns:
+                frame[column] = frame[column].astype("string").str.strip().astype(object)
+        for column in spec.numeric_columns:
+            if column in frame.columns:
+                frame[column] = pd.to_numeric(frame[column], errors="coerce")
+        return frame
+
+    def _build_enriched_sales(self) -> pd.DataFrame:
+        sales = self.table("sales")
+
+        if self.has("products"):
+            products = self.table("products")
+            product_columns = [
+                column
+                for column in (
+                    "product_id",
+                    "product_name",
+                    "product_category",
+                    "hs_code",
+                    "unit_weight_kg",
+                    "list_price_usd",
+                    "standard_cost_usd",
+                )
+                if column in products.columns
+            ]
+            sales = sales.merge(
+                products[product_columns].drop_duplicates("product_id"),
+                on="product_id",
+                how="left",
+                suffixes=("", "_product"),
+            )
+
+        if self.has("customers"):
+            customers = self.table("customers")
+            customer_columns = [
+                column
+                for column in ("customer_id", "customer_name", "segment", "customer_type")
+                if column in customers.columns
+            ]
+            sales = sales.merge(
+                customers[customer_columns].drop_duplicates("customer_id"),
+                on="customer_id",
+                how="left",
+                suffixes=("", "_customer"),
+            )
+
+        if "unit_price_usd" not in sales.columns:
+            quantity = sales["quantity"].replace(0, np.nan)
+            sales["unit_price_usd"] = sales["net_amount_usd"] / quantity
+        if "product_category" not in sales.columns:
+            sales["product_category"] = "Belirtilmemiş"
+        return sales
+
+
+_STORE: DataStore | None = None
+
+
+def configure_store(data_dir: str | Path) -> DataStore:
+    """Süreç genelinde kullanılacak veri deposunu ayarlar (MCP sunucuları başlarken çağırır)."""
+    global _STORE
+    _STORE = DataStore(Path(data_dir))
+    return _STORE
+
+
+def get_store() -> DataStore:
+    global _STORE
+    if _STORE is None:
+        _STORE = DataStore(Path("data"))
+    return _STORE
