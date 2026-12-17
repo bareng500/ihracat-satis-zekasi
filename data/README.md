@@ -8,6 +8,9 @@ Bu dizin, ajanların MCP sunucuları üzerinden eriştiği şirket verilerini i�
 - Her tablo `<tablo_adı>.parquet`, `<tablo_adı>.csv` veya `<tablo_adı>.xlsx` olarak aranır (bu öncelik sırasıyla).
 - CSV dosyaları UTF-8 (BOM'lu veya BOM'suz) olmalıdır; ondalık ayırıcı nokta (`.`) kullanılmalıdır.
 - Tarih sütunları `YYYY-AA-GG`, dönem (`period`) sütunları `YYYY-AA` biçimindedir.
+- Tablolar arası eşleştirmede kullanılan kimlik ve kod sütunları (ör. `customer_id`, `product_id`, `invoice_id`,
+  `hs_code`, `hs_code_prefix`) CSV ve Excel dosyalarından metin olarak okunur; baştaki sıfırlar korunur
+  (`080222` ≠ `80222`). Aynı kodu tüm tablolarda aynı yazımla kullanın.
 - Tutar sütunlarında `_usd` son eki raporlama para birimini (varsayılan USD) ifade eder.
 - Sütun adları küçük harf ve alt çizgi ile yazılır. **Zorunlu** sütunlar eksikse tablo yüklenmez; **isteğe bağlı**
   sütunlar mevcutsa ilgili analizler zenginleşir.

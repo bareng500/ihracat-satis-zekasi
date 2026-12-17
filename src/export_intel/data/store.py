@@ -77,12 +77,16 @@ class DataStore:
             )
 
         logger.info("Tablo yükleniyor: %s (%s)", name, path)
+        # Kimlik/kod sütunları CSV ve Excel'den metin olarak okunur. Sayı olarak okunursa GTİP kodundaki
+        # baştaki sıfır kaybolur ("080222" → "80222", "08" öneki "8" olup 84xx kodlarıyla da eşleşir) ve
+        # boş hücre içeren sütunda kodlar ondalıklı olur ("1001" → "1001.0"), tablolar arası eşleşme bozulur.
+        id_dtypes = {column: str for column in spec.id_columns} or None
         if path.suffix == ".parquet":
             frame = pd.read_parquet(path)
         elif path.suffix == ".csv":
-            frame = pd.read_csv(path, encoding="utf-8-sig", low_memory=False)
+            frame = pd.read_csv(path, encoding="utf-8-sig", low_memory=False, dtype=id_dtypes)
         else:
-            frame = pd.read_excel(path)
+            frame = pd.read_excel(path, dtype=id_dtypes)
 
         frame.columns = [str(column).strip() for column in frame.columns]
         missing = [column for column in spec.required_columns if column not in frame.columns]
