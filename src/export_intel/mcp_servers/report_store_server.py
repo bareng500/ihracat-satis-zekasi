@@ -33,7 +33,8 @@ def _runs() -> list[Path]:
 
 
 def _checked(name: str, kind: str) -> str:
-    if not _SAFE_NAME.match(name):
+    # Nokta ile başlayan adlar ("." / "..") rapor dizininin dışına çıkmaya izin vereceği için reddedilir.
+    if not _SAFE_NAME.match(name) or name.startswith("."):
         raise ValueError(f"Geçersiz {kind}: {name}")
     return name
 

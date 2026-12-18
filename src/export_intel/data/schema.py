@@ -20,6 +20,18 @@ class TableSpec:
     period_columns: tuple[str, ...] = ()
     id_columns: tuple[str, ...] = ()
     numeric_columns: tuple[str, ...] = ()
+    #: Bir satırı tekil olarak tanımlaması beklenen sütunlar (veri doğrulamasında tekrar kontrolü için).
+    primary_key: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Reference:
+    """Tablolar arası referans: ``table.column`` değerleri ``ref_table.ref_column`` içinde bulunmalıdır."""
+
+    table: str
+    column: str
+    ref_table: str
+    ref_column: str
 
 
 TABLES: dict[str, TableSpec] = {
@@ -50,6 +62,7 @@ TABLES: dict[str, TableSpec] = {
             date_columns=("launch_date",),
             id_columns=("product_id", "hs_code"),
             numeric_columns=("unit_weight_kg", "list_price_usd", "standard_cost_usd"),
+            primary_key=("product_id",),
         ),
         TableSpec(
             name="product_costs",
@@ -65,6 +78,7 @@ TABLES: dict[str, TableSpec] = {
                 "packaging_cost_usd",
                 "unit_cost_usd",
             ),
+            primary_key=("product_id", "period"),
         ),
         TableSpec(
             name="customers",
@@ -74,6 +88,7 @@ TABLES: dict[str, TableSpec] = {
             date_columns=("first_order_date",),
             id_columns=("customer_id",),
             numeric_columns=("credit_limit_usd", "payment_terms_days"),
+            primary_key=("customer_id",),
         ),
         TableSpec(
             name="receivables",
@@ -83,6 +98,7 @@ TABLES: dict[str, TableSpec] = {
             date_columns=("invoice_date", "due_date", "paid_date"),
             id_columns=("invoice_id", "customer_id"),
             numeric_columns=("amount", "amount_usd", "paid_amount_usd"),
+            primary_key=("invoice_id",),
         ),
         TableSpec(
             name="budget",
@@ -100,6 +116,7 @@ TABLES: dict[str, TableSpec] = {
             date_columns=("created_date", "expected_close_date"),
             id_columns=("opportunity_id", "customer_id", "product_id"),
             numeric_columns=("expected_value_usd", "probability"),
+            primary_key=("opportunity_id",),
         ),
         TableSpec(
             name="activities",
@@ -108,6 +125,7 @@ TABLES: dict[str, TableSpec] = {
             required_columns=("activity_id", "customer_id", "activity_date", "activity_type"),
             date_columns=("activity_date",),
             id_columns=("activity_id", "customer_id"),
+            primary_key=("activity_id",),
         ),
         TableSpec(
             name="shipments",
@@ -124,6 +142,7 @@ TABLES: dict[str, TableSpec] = {
                 "weight_kg",
                 "container_count",
             ),
+            primary_key=("shipment_id",),
         ),
         TableSpec(
             name="fx_rates",
@@ -132,6 +151,7 @@ TABLES: dict[str, TableSpec] = {
             required_columns=("date", "currency", "rate_to_usd"),
             date_columns=("date",),
             numeric_columns=("rate_to_usd",),
+            primary_key=("date", "currency"),
         ),
         TableSpec(
             name="tariffs",
@@ -165,6 +185,7 @@ TABLES: dict[str, TableSpec] = {
             date_columns=("valid_until",),
             id_columns=("program_id",),
             numeric_columns=("max_amount_usd",),
+            primary_key=("program_id",),
         ),
         TableSpec(
             name="competitor_prices",
@@ -180,6 +201,7 @@ TABLES: dict[str, TableSpec] = {
             description="Ülke × kategori pazar büyüklüğü ve büyüme verileri",
             required_columns=("year", "country", "product_category", "market_size_usd"),
             numeric_columns=("year", "market_size_usd", "market_growth_pct", "import_value_usd"),
+            primary_key=("year", "country", "product_category"),
         ),
         TableSpec(
             name="inventory",
@@ -198,6 +220,21 @@ TABLES: dict[str, TableSpec] = {
             period_columns=("period",),
             id_columns=("product_id",),
             numeric_columns=("capacity_units", "planned_units", "actual_units"),
+            primary_key=("period", "product_id"),
         ),
     )
 }
+
+#: Veri doğrulamasında kontrol edilen tablolar arası referanslar.
+REFERENCES: tuple[Reference, ...] = (
+    Reference("sales", "customer_id", "customers", "customer_id"),
+    Reference("sales", "product_id", "products", "product_id"),
+    Reference("product_costs", "product_id", "products", "product_id"),
+    Reference("receivables", "customer_id", "customers", "customer_id"),
+    Reference("receivables", "invoice_id", "sales", "invoice_id"),
+    Reference("shipments", "invoice_id", "sales", "invoice_id"),
+    Reference("activities", "customer_id", "customers", "customer_id"),
+    Reference("inventory", "product_id", "products", "product_id"),
+    Reference("production_capacity", "product_id", "products", "product_id"),
+    Reference("competitor_prices", "product_id", "products", "product_id"),
+)

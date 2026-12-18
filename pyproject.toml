@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "export-sales-intelligence"
-version = "0.1.0"
+version = "0.2.0"
 description = "İhracat firmaları için satış, tahmin ve kârlılık analizi yapan çoklu yapay zekâ ajanı platformu (Claude + MCP)."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -14,6 +14,7 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Operating System :: OS Independent",
     "Intended Audience :: Financial and Insurance Industry",
     "Topic :: Office/Business :: Financial :: Spreadsheet",
@@ -34,11 +35,27 @@ dependencies = [
     "rich>=13.7",
 ]
 
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
 [project.scripts]
 export-intel = "export_intel.cli:app"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/export_intel"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+markers = [
+    "integration: MCP sunucularını gerçek alt süreç olarak başlatan (daha yavaş) testler",
+]
+filterwarnings = [
+    "ignore::DeprecationWarning:statsmodels.*",
+]
 
 [tool.ruff]
 line-length = 110

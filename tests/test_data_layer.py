@@ -1,0 +1,304 @@
+"""Veri deposu, filtreler ve kârlılık hesaplarının testleri."""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from export_intel.data import DataNotAvailableError, DataSchemaError, DataStore
+from export_intel.data.filters import apply_sales_filters, as_list, filter_dates, filter_values
+from export_intel.data.metrics import (
+    logistics_cost_by_invoice,
+    margin_table,
+    pct_change,
+    safe_ratio,
+    sales_with_costs,
+    summarize_sales,
+)
+from export_intel.data.store import to_period_strings
+
+# ---------------------------------------------------------------------------
+# DataStore
+# ---------------------------------------------------------------------------
+
+
+def _write(path, text: str) -> None:
+    path.write_text(text, encoding="utf-8")
+
+
+def test_id_columns_are_read_as_text(tmp_path) -> None:
+    _write(
+        tmp_path / "products.csv",
+        "product_id,product_name,product_category,hs_code\n"
+        "001,Vana,Vana,080222\n"
+        "002,Pompa,Pompa,\n"
+        "003,Filtre,Filtre,1001\n",
+    )
+    products = DataStore(tmp_path).table("products")
+    assert products["product_id"].tolist() == ["001", "002", "003"]
+    assert products.loc[0, "hs_code"] == "080222"  # baştaki sıfır korunur
+    assert products.loc[2, "hs_code"] == "1001"  # boş hücre yüzünden "1001.0" olmaz
+    assert pd.isna(products.loc[1, "hs_code"])
+
+
+def test_headers_are_trimmed_and_bom_is_ignored(tmp_path) -> None:
+    (tmp_path / "customers.csv").write_bytes(
+        "\ufeffcustomer_id , customer_name,country\n C1 ,Acme GmbH,Almanya\n".encode("utf-8")
+    )
+    customers = DataStore(tmp_path).table("customers")
+    assert list(customers.columns) == ["customer_id", "customer_name", "country"]
+    assert customers.loc[0, "customer_id"] == "C1"
+
+
+def test_missing_required_column_raises(tmp_path) -> None:
+    _write(tmp_path / "customers.csv", "customer_id,country\nC1,Almanya\n")
+    with pytest.raises(DataSchemaError, match="customer_name"):
+        DataStore(tmp_path).table("customers")
+
+
+def test_missing_and_unknown_tables(tmp_path) -> None:
+    data_store = DataStore(tmp_path)
+    assert not data_store.has("sales")
+    assert data_store.available_tables()["sales"] is None
+    with pytest.raises(DataNotAvailableError):
+        data_store.table("sales")
+    with pytest.raises(KeyError, match="Bilinmeyen tablo"):
+        data_store.table("olmayan_tablo")
+
+
+def test_parquet_has_priority_over_csv(tmp_path) -> None:
+    pd.DataFrame({"customer_id": ["P"], "customer_name": ["Parquet"], "country": ["X"]}).to_parquet(
+        tmp_path / "customers.parquet"
+    )
+    _write(tmp_path / "customers.csv", "customer_id,customer_name,country\nC,Csv,Y\n")
+    data_store = DataStore(tmp_path)
+    assert data_store.path_for("customers").suffix == ".parquet"
+    assert data_store.table("customers").loc[0, "customer_name"] == "Parquet"
+
+
+def test_excel_files_are_supported(tmp_path) -> None:
+    pd.DataFrame(
+        {"product_id": ["007"], "product_name": ["X"], "product_category": ["Y"], "hs_code": ["0102"]}
+    ).to_excel(tmp_path / "products.xlsx", index=False)
+    products = DataStore(tmp_path).table("products")
+    assert products.loc[0, "product_id"] == "007"
+    assert products.loc[0, "hs_code"] == "0102"
+
+
+def test_types_are_normalized(tmp_path) -> None:
+    _write(
+        tmp_path / "product_costs.csv",
+        "product_id,period,unit_cost_usd\nP1,2026-01,10.5\nP1,2026-02-01,abc\nP1,olmayan,12\n",
+    )
+    costs = DataStore(tmp_path).table("product_costs")
+    assert costs["period"].tolist()[:2] == ["2026-01", "2026-02"]
+    assert pd.isna(costs.loc[2, "period"])  # okunamayan dönem "NaT" metni değil, boş değer olur
+    assert costs.loc[0, "unit_cost_usd"] == 10.5
+    assert pd.isna(costs.loc[1, "unit_cost_usd"])
+
+
+def test_period_strings_accept_mixed_inputs() -> None:
+    values = pd.Series(["2026-03", "2026-04-15", None, pd.Timestamp("2026-05-20"), ""], dtype=object)
+    result = to_period_strings(values)
+    assert result.iloc[0] == "2026-03"
+    assert result.iloc[1] == "2026-04"
+    assert pd.isna(result.iloc[2])
+    assert result.iloc[3] == "2026-05"
+    assert pd.isna(result.iloc[4])
+
+
+def test_table_returns_copy_that_does_not_leak_new_columns(tmp_path) -> None:
+    _write(tmp_path / "customers.csv", "customer_id,customer_name,country\nC1,A,Almanya\n")
+    data_store = DataStore(tmp_path)
+    frame = data_store.table("customers")
+    frame["yeni"] = 1
+    assert "yeni" not in data_store.table("customers").columns
+
+
+def test_enriched_sales_joins_master_data(make_store) -> None:
+    data_store = make_store(
+        {
+            "sales": [
+                {"invoice_id": "I1", "invoice_date": "2026-01-10", "customer_id": "C1", "product_id": "P1",
+                 "country": "Almanya", "quantity": 4, "net_amount_usd": 100.0},
+                {"invoice_id": "I2", "invoice_date": "2026-01-11", "customer_id": "C2", "product_id": "P9",
+                 "country": "Fransa", "quantity": 0, "net_amount_usd": 50.0},
+            ],
+            "products": [{"product_id": "P1", "product_name": "Vana", "product_category": "Vana"}],
+            "customers": [{"customer_id": "C1", "customer_name": "Acme", "country": "Almanya", "segment": "stratejik"}],
+        },
+        activate=False,
+    )
+    sales = data_store.sales()
+    assert sales.loc[0, "product_name"] == "Vana"
+    assert sales.loc[0, "customer_name"] == "Acme"
+    assert sales.loc[0, "segment"] == "stratejik"
+    assert sales.loc[0, "unit_price_usd"] == 25.0
+    assert pd.isna(sales.loc[1, "unit_price_usd"])  # sıfır miktarda birim fiyat tanımsız
+    assert pd.isna(sales.loc[1, "product_name"])  # katalogda olmayan ürün
+
+
+def test_enriched_sales_without_products_gets_placeholder_category(make_store) -> None:
+    data_store = make_store(
+        {
+            "sales": [
+                {"invoice_id": "I1", "invoice_date": "2026-01-10", "customer_id": "C1", "product_id": "P1",
+                 "country": "Almanya", "quantity": 1, "net_amount_usd": 10.0}
+            ]
+        },
+        activate=False,
+    )
+    assert data_store.sales()["product_category"].tolist() == ["Belirtilmemiş"]
+
+
+# ---------------------------------------------------------------------------
+# Filtreler
+# ---------------------------------------------------------------------------
+
+
+def test_as_list() -> None:
+    assert as_list(None) == []
+    assert as_list("Almanya, Fransa ,") == ["Almanya", "Fransa"]
+    assert as_list([" A ", "", 3]) == ["A", "3"]
+
+
+def test_filter_dates_includes_end_day() -> None:
+    frame = pd.DataFrame({"d": pd.to_datetime(["2026-01-01", "2026-01-31 18:00", "2026-02-01"])})
+    assert len(filter_dates(frame, "d", "2026-01-01", "2026-01-31")) == 2
+    assert len(filter_dates(frame, "d", "2026-02-01", None)) == 1
+    assert len(filter_dates(frame, "olmayan", "2026-02-01", None)) == 3
+
+
+def test_filter_values_is_case_insensitive() -> None:
+    frame = pd.DataFrame({"country": ["Almanya", "FRANSA", "İtalya"]})
+    assert filter_values(frame, "country", ["almanya", "fransa"])["country"].tolist() == ["Almanya", "FRANSA"]
+    assert len(filter_values(frame, "country", None)) == 3
+
+
+def test_apply_sales_filters_combines_conditions() -> None:
+    frame = pd.DataFrame(
+        {
+            "invoice_date": pd.to_datetime(["2026-01-05", "2026-02-05", "2026-02-06"]),
+            "country": ["Almanya", "Almanya", "Fransa"],
+            "product_category": ["Vana", "Pompa", "Vana"],
+            "product_id": ["P1", "P2", "P1"],
+            "customer_id": ["C1", "C1", "C2"],
+        }
+    )
+    result = apply_sales_filters(frame, "2026-02-01", "2026-02-28", countries=["Almanya"])
+    assert result["product_id"].tolist() == ["P2"]
+    assert apply_sales_filters(frame, product_categories="Vana", customer_ids=["C2"])["country"].tolist() == ["Fransa"]
+
+
+# ---------------------------------------------------------------------------
+# Metrikler ve marjlar
+# ---------------------------------------------------------------------------
+
+
+def test_safe_ratio_and_pct_change() -> None:
+    assert math.isnan(safe_ratio(1.0, 0))
+    assert safe_ratio(6.0, 3.0) == 2.0
+    series = safe_ratio(pd.Series([1.0, 2.0]), pd.Series([0.0, 4.0]))
+    assert math.isnan(series.iloc[0]) and series.iloc[1] == 0.5
+    assert pct_change(110, 100) == pytest.approx(10.0)
+    assert pct_change(-50, -100) == pytest.approx(50.0)
+    assert pct_change(5, 0) is None
+    assert pct_change(np.nan, 10) is None
+
+
+@pytest.fixture
+def margin_store(make_store):
+    return make_store(
+        {
+            "sales": [
+                {"invoice_id": "I1", "invoice_date": "2026-01-10", "customer_id": "C1", "product_id": "P1",
+                 "country": "Almanya", "quantity": 10, "net_amount_usd": 1000.0, "discount_usd": 100.0},
+                {"invoice_id": "I1", "invoice_date": "2026-01-10", "customer_id": "C1", "product_id": "P2",
+                 "country": "Almanya", "quantity": 5, "net_amount_usd": 3000.0, "discount_usd": 0.0},
+                {"invoice_id": "I2", "invoice_date": "2026-02-05", "customer_id": "C2", "product_id": "P1",
+                 "country": "Fransa", "quantity": 20, "net_amount_usd": 1800.0, "discount_usd": 200.0},
+            ],
+            "products": [
+                {"product_id": "P1", "product_name": "Vana", "product_category": "A", "standard_cost_usd": 60.0},
+                {"product_id": "P2", "product_name": "Pompa", "product_category": "B", "standard_cost_usd": 400.0},
+            ],
+            "product_costs": [{"product_id": "P1", "period": "2026-01", "unit_cost_usd": 50.0}],
+            "shipments": [
+                {"shipment_id": "S1", "invoice_id": "I1", "ship_date": "2026-01-11", "destination_country": "Almanya",
+                 "freight_cost_usd": 300.0, "insurance_cost_usd": 20.0, "customs_cost_usd": 50.0,
+                 "other_cost_usd": 30.0},
+                {"shipment_id": "S2", "invoice_id": "I2", "ship_date": "2026-02-06", "destination_country": "Fransa",
+                 "freight_cost_usd": 100.0, "insurance_cost_usd": None, "customs_cost_usd": None,
+                 "other_cost_usd": None},
+            ],
+        }
+    )
+
+
+def test_logistics_cost_by_invoice(margin_store) -> None:
+    costs = logistics_cost_by_invoice(margin_store)
+    assert costs.to_dict() == {"I1": 400.0, "I2": 100.0}
+
+
+def test_sales_with_costs_allocates_logistics_and_uses_monthly_costs(margin_store) -> None:
+    frame = sales_with_costs(margin_store).set_index(["invoice_id", "product_id"])
+    # Lojistik maliyeti fatura içinde net tutar oranında dağıtılır.
+    assert frame.loc[("I1", "P1"), "logistics_cost_usd"] == pytest.approx(100.0)
+    assert frame.loc[("I1", "P2"), "logistics_cost_usd"] == pytest.approx(300.0)
+    assert frame.loc[("I2", "P1"), "logistics_cost_usd"] == pytest.approx(100.0)
+    # Ocak için aylık maliyet, Şubat için standart maliyet kullanılır.
+    assert frame.loc[("I1", "P1"), "cogs_usd"] == pytest.approx(500.0)
+    assert frame.loc[("I2", "P1"), "cogs_usd"] == pytest.approx(1200.0)
+    assert frame.loc[("I1", "P2"), "cogs_usd"] == pytest.approx(2000.0)
+    assert not frame["cost_source_missing"].any()
+
+
+def test_logistics_allocation_uses_whole_invoice_before_filtering(margin_store) -> None:
+    frame = sales_with_costs(margin_store, product_ids=["P1"], countries=["Almanya"])
+    assert len(frame) == 1
+    assert frame["logistics_cost_usd"].iloc[0] == pytest.approx(100.0)
+
+
+def test_margin_table_by_product(margin_store) -> None:
+    table = margin_table(sales_with_costs(margin_store), ["product_id"]).set_index("product_id")
+    p1 = table.loc["P1"]
+    assert p1["revenue_usd"] == pytest.approx(2800.0)
+    assert p1["cogs_usd"] == pytest.approx(1700.0)
+    assert p1["gross_margin_usd"] == pytest.approx(1100.0)
+    assert p1["gross_margin_pct"] == pytest.approx(1100 / 2800 * 100)
+    assert p1["logistics_cost_usd"] == pytest.approx(200.0)
+    assert p1["contribution_margin_usd"] == pytest.approx(900.0)
+    assert table["revenue_share_pct"].sum() == pytest.approx(100.0)
+
+    total = margin_table(sales_with_costs(margin_store), [])
+    assert len(total) == 1
+    assert total.loc[0, "contribution_margin_usd"] == pytest.approx(900.0 + 700.0)
+
+
+def test_missing_costs_are_flagged(make_store) -> None:
+    data_store = make_store(
+        {
+            "sales": [
+                {"invoice_id": "I1", "invoice_date": "2026-01-10", "customer_id": "C1", "product_id": "P1",
+                 "country": "Almanya", "quantity": 2, "net_amount_usd": 100.0}
+            ],
+            "products": [{"product_id": "P1", "product_name": "Vana", "product_category": "A"}],
+        }
+    )
+    frame = sales_with_costs(data_store)
+    assert frame["cost_source_missing"].tolist() == [True]
+    assert frame["cogs_usd"].tolist() == [0.0]
+    assert frame["logistics_cost_usd"].tolist() == [0.0]  # sevkiyat tablosu yok
+
+
+def test_summarize_sales(margin_store) -> None:
+    summary = summarize_sales(margin_store.sales(), ["country"]).set_index("country")
+    assert summary.loc["Almanya", "revenue_usd"] == pytest.approx(4000.0)
+    assert summary.loc["Almanya", "invoice_count"] == 1
+    assert summary.loc["Fransa", "discount_rate_pct"] == pytest.approx(10.0)
+    assert summary["revenue_share_pct"].sum() == pytest.approx(100.0)
+    total = summarize_sales(margin_store.sales(), [])
+    assert total.loc[0, "customer_count"] == 2

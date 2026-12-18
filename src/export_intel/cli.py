@@ -2,15 +2,19 @@
 
 Örnekler::
 
+    export-intel sample-data --output data
+    export-intel validate-data
     export-intel agents
     export-intel run product_profitability --start 2026-01-01 --end 2026-06-30
     export-intel workflow monthly_review --country Almanya --country Fransa
     export-intel ask "Gelecek çeyrekte hangi ürünlerde marj baskısı bekleniyor?"
+    export-intel reports
 """
 
 import asyncio
 import json
 import logging
+import sys
 from collections.abc import Awaitable, Callable
 from datetime import date
 from pathlib import Path
@@ -21,6 +25,7 @@ import typer
 from rich.console import Console
 from rich.logging import RichHandler
 from rich.markdown import Markdown
+from rich.markup import escape
 from rich.table import Table
 
 from export_intel import __version__
@@ -96,9 +101,26 @@ def _setup_logging(level: str, verbose: bool) -> None:
         logging.getLogger(noisy).setLevel(logging.INFO if verbose else logging.WARNING)
 
 
+def _ensure_utf8_output() -> None:
+    """Çıktı UTF-8 değilse (ör. Windows'ta dosyaya yönlendirme) Türkçe karakterlerde hata almamak için
+    standart çıktıları UTF-8'e çevirir."""
+    for stream in (sys.stdout, sys.stderr):
+        encoding = (getattr(stream, "encoding", None) or "").lower().replace("-", "")
+        if encoding != "utf8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (ValueError, OSError):  # pragma: no cover - yeniden yapılandırılamayan akışlar
+                pass
+
+
+def _cli_path(path: Optional[Path]) -> Optional[Path]:
+    """Komut satırında verilen göreli yolları, yapılandırma dizinine değil çalışılan dizine göre çözer."""
+    return path.expanduser().resolve() if path is not None else None
+
+
 def _load(config_dir: Path, data_dir: Optional[Path], reports_dir: Optional[Path], verbose: bool = False) -> AppConfig:
     try:
-        config = load_config(config_dir, data_dir=data_dir, reports_dir=reports_dir)
+        config = load_config(config_dir, data_dir=_cli_path(data_dir), reports_dir=_cli_path(reports_dir))
     except (FileNotFoundError, ValueError) as exc:
         console.print(f"[red]Yapılandırma hatası:[/red] {exc}")
         raise typer.Exit(2) from exc
@@ -163,10 +185,10 @@ def _execute(config: AppConfig, runner: Callable[[Any], Awaitable[RunOutcome]]) 
         with console.status("[bold]Ajanlar çalışıyor...[/bold]", spinner="dots"):
             return asyncio.run(main())
     except KeyError as exc:
-        console.print(f"[red]{exc.args[0] if exc.args else exc}[/red]")
+        console.print(f"[red]{escape(str(exc.args[0] if exc.args else exc))}[/red]")
         raise typer.Exit(2) from exc
     except PlanningError as exc:
-        console.print(f"[red]Plan oluşturulamadı:[/red] {exc}")
+        console.print(f"[red]Plan oluşturulamadı:[/red] {escape(str(exc))}")
         raise typer.Exit(1) from exc
     except anthropic.AuthenticationError as exc:
         console.print(
@@ -175,7 +197,7 @@ def _execute(config: AppConfig, runner: Callable[[Any], Awaitable[RunOutcome]]) 
         )
         raise typer.Exit(1) from exc
     except anthropic.APIError as exc:
-        console.print(f"[red]Claude API hatası:[/red] {exc}")
+        console.print(f"[red]Claude API hatası:[/red] {escape(str(exc))}")
         raise typer.Exit(1) from exc
     except KeyboardInterrupt as exc:
         console.print("[yellow]İptal edildi.[/yellow]")
@@ -212,10 +234,10 @@ def _print_outcome(outcome: RunOutcome) -> None:
     console.print(table)
 
     for name, reason in sorted(outcome.failed_servers.items()):
-        console.print(f"[yellow]Uyarı:[/yellow] '{name}' MCP sunucusuna bağlanılamadı: {reason}")
+        console.print(f"[yellow]Uyarı:[/yellow] '{escape(name)}' MCP sunucusuna bağlanılamadı: {escape(reason)}")
     for result in outcome.all_results():
         if result.error:
-            console.print(f"[red]{result.display_name}:[/red] {result.error}")
+            console.print(f"[red]{escape(result.display_name)}:[/red] {escape(result.error)}")
 
     final = outcome.final_result()
     if final is not None and final.report is not None:
@@ -254,6 +276,7 @@ def main(
     ] = None,
 ) -> None:
     """İhracat Satış Zekâsı komut satırı arayüzü."""
+    _ensure_utf8_output()
 
 
 # ---------------------------------------------------------------------------
@@ -427,8 +450,173 @@ def ask(
     params = _build_params(config, start, end, country, category, customer, param)
     outcome = _execute(config, lambda orchestrator: orchestrator.ask(question, params))
     if outcome.plan is not None and outcome.plan.reasoning:
-        console.print(f"[dim]Plan: {outcome.plan.reasoning}[/dim]")
+        console.print(f"[dim]Plan: {escape(outcome.plan.reasoning)}[/dim]")
     _print_outcome(outcome)
+
+
+# ---------------------------------------------------------------------------
+# Veri komutları
+# ---------------------------------------------------------------------------
+
+SEVERITY_LABELS = {"error": ("HATA", "red"), "warning": ("UYARI", "yellow"), "info": ("BİLGİ", "cyan")}
+TABLE_STATE_LABELS = {"ok": ("var", "green"), "missing": ("yok", "dim"), "invalid": ("hatalı", "red")}
+
+
+@app.command("sample-data")
+def sample_data(
+    output: Annotated[
+        Optional[Path],
+        typer.Option("--output", "-o", help="Çıktı dizini; verilmezse settings.yaml'daki data_dir kullanılır."),
+    ] = None,
+    months: Annotated[int, typer.Option("--months", "-m", min=6, max=120, help="Üretilecek satış geçmişi (ay).")] = 36,
+    end_month: Annotated[
+        Optional[str], typer.Option("--end-month", help="Verinin son ayı (YYYY-AA); varsayılan: geçen ay.")
+    ] = None,
+    seed: Annotated[int, typer.Option("--seed", help="Rastgelelik tohumu; aynı tohum aynı veriyi üretir.")] = 42,
+    fmt: Annotated[str, typer.Option("--format", "-f", help="Dosya biçimi: csv, parquet veya xlsx.")] = "csv",
+    overwrite: Annotated[
+        bool, typer.Option("--overwrite", help="Dizindeki aynı biçimli örnek dosyaların üzerine yazar.")
+    ] = False,
+    config_dir: ConfigDirOption = Path("config"),
+) -> None:
+    """Ajanları denemek için tutarlı, sentetik bir ihracat veri seti (18 tablo) üretir."""
+    from export_intel.sample_data import OUTPUT_EXTENSIONS, write_sample_data
+
+    if fmt not in OUTPUT_EXTENSIONS:
+        raise typer.BadParameter(f"Geçersiz biçim: {fmt!r}. Seçenekler: {', '.join(OUTPUT_EXTENSIONS)}", param_hint="--format")
+    target = output if output is not None else _load(config_dir, None, None).settings.data_dir
+
+    try:
+        with console.status("Örnek veri üretiliyor..."):
+            result = write_sample_data(
+                target, months=months, end_month=end_month, seed=seed, fmt=fmt, overwrite=overwrite
+            )
+    except FileExistsError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(1) from exc
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--end-month") from exc
+
+    table = Table(title=f"Örnek veri seti ({result.first_month} → {result.last_month})")
+    table.add_column("Tablo", style="bold cyan")
+    table.add_column("Satır", justify="right")
+    table.add_column("Dosya")
+    for name, path in result.files.items():
+        table.add_row(name, f"{result.row_counts[name]:,}", escape(str(path)))
+    console.print(table)
+    console.print(
+        "[dim]Veriler sentetiktir; mevzuat, teşvik, rakip ve pazar tablolarındaki oranlar örnek amaçlıdır.[/dim]\n"
+        f"Sonraki adım: [bold]export-intel validate-data --data-dir {escape(str(result.output_dir))}[/bold]"
+    )
+
+
+def _print_validation(report: Any) -> None:
+    table = Table(title=f"Veri denetimi: {escape(report.data_dir)}")
+    table.add_column("Tablo", style="bold cyan")
+    table.add_column("Durum")
+    table.add_column("Satır", justify="right")
+    table.add_column("Sütun", justify="right")
+    table.add_column("Hata / uyarı", justify="right")
+    for check in report.tables:
+        label, style = TABLE_STATE_LABELS.get(check.status, (check.status, ""))
+        issues = report.issues_for(check.name)
+        errors = sum(1 for issue in issues if issue.severity == "error")
+        warnings = sum(1 for issue in issues if issue.severity == "warning")
+        table.add_row(
+            check.name,
+            f"[{style}]{label}[/{style}]" if style else label,
+            f"{check.rows:,}" if check.rows is not None else "-",
+            str(check.columns) if check.columns is not None else "-",
+            f"{errors} / {warnings}" if (errors or warnings) else "-",
+        )
+    console.print(table)
+
+    for issue in report.issues:
+        label, style = SEVERITY_LABELS.get(issue.severity, (issue.severity, ""))
+        scope = f"[bold]{escape(issue.table)}[/bold]: " if issue.table else ""
+        line = f"[{style}]{label}[/{style}] {scope}{escape(issue.message)}"
+        if issue.examples:
+            line += f" [dim](örnek: {escape(', '.join(issue.examples))})[/dim]"
+        console.print(line)
+
+    if report.sales_first_date:
+        console.print(
+            f"Satış geçmişi: {report.sales_first_date} → {report.sales_last_date} ({report.sales_months} ay)"
+        )
+    verdict = "[green]Veri analize hazır.[/green]" if report.ok else "[red]Analizden önce hataları giderin.[/red]"
+    console.print(f"Sonuç: {len(report.errors)} hata, {len(report.warnings)} uyarı. {verdict}")
+
+
+@app.command("validate-data")
+def validate_data_command(
+    config_dir: ConfigDirOption = Path("config"),
+    data_dir: DataDirOption = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Sonucu JSON olarak yazdırır.")] = False,
+    strict: Annotated[bool, typer.Option("--strict", help="Uyarı varsa da hata koduyla (1) çıkar.")] = False,
+) -> None:
+    """Veri dizinindeki tabloları denetler: şema, tür dönüşümü, tekrarlar, tablolar arası referanslar."""
+    from export_intel.data.validation import validate_data
+
+    directory = data_dir if data_dir is not None else _load(config_dir, None, None).settings.data_dir
+    report = validate_data(directory)
+    if as_json:
+        typer.echo(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        _print_validation(report)
+    if not report.ok or (strict and report.warnings):
+        raise typer.Exit(1)
+
+
+# ---------------------------------------------------------------------------
+# Rapor arşivi
+# ---------------------------------------------------------------------------
+
+
+@app.command("reports")
+def list_archived_reports(
+    run_id: Annotated[
+        Optional[str], typer.Argument(help="Özeti gösterilecek çalıştırma; verilmezse arşiv listelenir.")
+    ] = None,
+    limit: Annotated[int, typer.Option("--limit", "-n", min=1, help="Listelenecek en fazla çalıştırma.")] = 20,
+    config_dir: ConfigDirOption = Path("config"),
+    reports_dir: ReportsDirOption = None,
+) -> None:
+    """Rapor arşivindeki önceki çalıştırmaları listeler veya bir çalıştırmanın özetini gösterir."""
+    from export_intel.reporting.archive import list_runs, read_run_summary, status_counts
+
+    directory = reports_dir if reports_dir is not None else _load(config_dir, None, None).settings.reports_dir
+    if run_id:
+        try:
+            summary = read_run_summary(directory, run_id)
+        except ValueError as exc:
+            console.print(f"[red]{escape(str(exc))}[/red]")
+            raise typer.Exit(1) from exc
+        console.print(Markdown(summary))
+        return
+
+    runs = list_runs(directory, limit)
+    if not runs:
+        console.print(f"[yellow]Arşivde rapor yok:[/yellow] {escape(str(directory))}")
+        return
+
+    table = Table(title=f"Rapor arşivi ({len(runs)})")
+    table.add_column("Çalıştırma", style="bold cyan")
+    table.add_column("Tür")
+    table.add_column("Başlık")
+    table.add_column("Dönem")
+    table.add_column("Ajan (tamamlanan / toplam)", justify="right")
+    for manifest in runs:
+        params = manifest.get("params") or {}
+        counts = status_counts(manifest)
+        table.add_row(
+            escape(str(manifest.get("run_id"))),
+            escape(str(manifest.get("workflow") or manifest.get("kind") or "-")),
+            escape(str(manifest.get("title") or "-")),
+            escape(f"{params.get('start_date', '?')} → {params.get('end_date', '?')}"),
+            f"{counts.get('completed', 0)} / {sum(counts.values())}",
+        )
+    console.print(table)
+    console.print("[dim]Bir çalıştırmanın özeti için: export-intel reports <çalıştırma>[/dim]")
 
 
 if __name__ == "__main__":
