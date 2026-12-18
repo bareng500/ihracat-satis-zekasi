@@ -1,5 +1,5 @@
 anthropic>=1.14
-mcp>=1.10
+mcp>=1.10,<2
 pandas>=2.1
 numpy>=1.26
 statsmodels>=0.14

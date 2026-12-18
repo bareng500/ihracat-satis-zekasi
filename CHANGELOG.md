@@ -1,0 +1,37 @@
+# Değişiklik günlüğü
+
+Bu dosya projedeki önemli değişiklikleri listeler. Sürümler [Anlamsal Sürümleme](https://semver.org/lang/tr/)
+kurallarını izler.
+
+## [0.2.0] — 2026-12-19
+
+### Eklenenler
+
+- **Örnek veri üreteci** (`export-intel sample-data`): veri sözlüğündeki 18 tablonun tamamını içeren, tutarlı ve
+  deterministik sentetik bir ihracat veri seti üretir (12 ülke, 25 ürün, 60 müşteri; CSV, Parquet veya Excel).
+  Veri seti, ajanların bulması beklenen örüntüleri içerir: mevsimsellik, sipariş vermeyi bırakan ve ödemeleri
+  geciken müşteriler, zarar eden ürünler, yüksek iskontolar, stok darboğazları, satış yapılmayan aday pazarlar.
+- **Veri denetimi** (`export-intel validate-data`): eksik sütunlar, okunamayan tarih/sayı değerleri, boş zorunlu
+  hücreler, birincil anahtar tekrarları, tablolar arası referans hataları, iş kuralı ihlalleri ve veri kapsamı
+  (satış geçmişi, maliyet ve kur kapsamı). `--json` ve `--strict` seçenekleriyle CI'da kullanılabilir.
+- **Rapor arşivi komutu** (`export-intel reports`): önceki çalıştırmaları listeler ve özetlerini gösterir.
+- Veri şemasına birincil anahtar ve tablolar arası referans tanımları.
+- **Test paketi** (pytest): veri katmanı, 55 MCP aracının tamamı, ajan araç kullanım döngüsü, Claude istemcisi,
+  orkestratör ve planlayıcı, CLI, yapılandırma, raporlama ve gerçek stdio MCP entegrasyonu. Testler Claude
+  API'sine istek göndermez.
+- **GitHub Actions CI**: Ruff, Linux (Python 3.10–3.13) ve Windows (Python 3.12) test matrisi, CLI duman testi.
+
+### Düzeltilenler
+
+- `reports` MCP sunucusunda `..` gibi adlarla rapor dizininin dışına çıkılabilmesi engellendi.
+- Geçersiz `period` değerleri `"NaT"` metni yerine boş değer olarak okunuyor; dönem eşleşmelerinde yanlış
+  eşleşme olmuyor.
+- Komut satırında verilen göreli `--data-dir` / `--reports-dir` yolları artık yapılandırma dizinine değil, komutun
+  çalıştırıldığı dizine göre çözülüyor.
+- Windows'ta çıktı dosyaya yönlendirildiğinde Türkçe karakterler nedeniyle oluşan kodlama hataları giderildi.
+- Hata mesajlarındaki köşeli parantezler Rich işaretlemesi olarak yorumlanmıyor.
+
+## [0.1.0]
+
+- İlk sürüm: 20 uzman ajan, 10 özel MCP sunucusu (55 araç), orkestratör, planlayıcı, hazır iş akışları ve
+  `export-intel` komut satırı arayüzü.

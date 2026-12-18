@@ -1,5 +1,7 @@
 # İhracat Satış Zekâsı (Export Sales Intelligence)
 
+[![CI](https://github.com/bareng500/ihracat-satis-zekasi/actions/workflows/ci.yml/badge.svg)](https://github.com/bareng500/ihracat-satis-zekasi/actions/workflows/ci.yml)
+
 İhracat yapan şirketler için **20 yapay zekâ ajanından** oluşan bir analiz platformu. Ajanlar şirketin satış,
 maliyet, müşteri, lojistik, kur, pazar ve mevzuat verilerini **özel MCP sunucuları** üzerinden sorgular. Geçmiş
 satışları analiz eder, gelecek satışları tahmin edip yorumlar, ürün ve müşteri bazında kârlılığı ölçer, riskleri
@@ -19,6 +21,7 @@ teslim eder.
 - [MCP sunucuları ve araçlar](#mcp-sunucuları-ve-araçlar)
 - [Hazır iş akışları](#hazır-iş-akışları)
 - [Kurulum](#kurulum)
+- [Hızlı başlangıç (örnek veriyle)](#hızlı-başlangıç-örnek-veriyle)
 - [Claude API kimlik doğrulaması](#claude-api-kimlik-doğrulaması)
 - [Verilerin hazırlanması](#verilerin-hazırlanması)
 - [Yapılandırma](#yapılandırma)
@@ -27,6 +30,7 @@ teslim eder.
 - [Çıktılar ve rapor arşivi](#çıktılar-ve-rapor-arşivi)
 - [MCP sunucularını bağımsız çalıştırma](#mcp-sunucularını-bağımsız-çalıştırma)
 - [Genişletme](#genişletme)
+- [Testler ve geliştirme](#testler-ve-geliştirme)
 - [Proje yapısı](#proje-yapısı)
 
 ---
@@ -186,6 +190,33 @@ pip install -e .
 Kurulumdan sonra `export-intel` komutu kullanılabilir. Aynı arayüze `python -m export_intel` ile de
 erişilebilir.
 
+## Hızlı başlangıç (örnek veriyle)
+
+Kendi verilerinizi hazırlamadan önce platformu sentetik bir veri setiyle deneyebilirsiniz:
+
+```bash
+export-intel sample-data --output data          # 18 tabloluk, 36 aylık örnek ihracat verisi
+export-intel validate-data --data-dir data      # veri denetimi
+export-intel run sales_performance              # ilk analiz (Claude API kimlik bilgisi gerekir)
+export-intel reports                            # rapor arşivi
+```
+
+Örnek veri seti deterministiktir (`--seed` aynıysa aynı veri üretilir) ve analizlerde bulunması beklenen
+örüntüler içerir: mevsimsellik (Ağustos dip), sipariş vermeyi bırakan ve ödemeleri geciken müşteriler, zarar
+eden ürünler, yüksek iskontolu faturalar, stok darboğazları ve satış yapılmayan aday pazarlar.
+
+| Seçenek | Açıklama |
+|---|---|
+| `--output`, `-o` | Çıktı dizini (varsayılan: `settings.yaml` → `data_dir`) |
+| `--months`, `-m` | Satış geçmişi uzunluğu, 6–120 ay (varsayılan 36) |
+| `--end-month` | Verinin son ayı, `YYYY-AA` (varsayılan: geçen ay) |
+| `--seed` | Rastgelelik tohumu (varsayılan 42) |
+| `--format`, `-f` | `csv`, `parquet` veya `xlsx` |
+| `--overwrite` | Dizindeki aynı biçimli dosyaların üzerine yazar; aksi halde mevcut veri korunur |
+
+> Örnek veriler tamamen sentetiktir. Gümrük vergisi, ticaret anlaşması, kısıtlama, teşvik, rakip ve pazar
+> tablolarındaki oran ve tutarlar yalnızca örnek amaçlıdır; gerçek mevzuatı yansıtmaz.
+
 ## Claude API kimlik doğrulaması
 
 Uygulama Anthropic Python SDK'sını kullanır; kimlik bilgisi SDK tarafından otomatik olarak bulunur. İki yol
@@ -224,6 +255,29 @@ Kimlik bilgileri hiçbir yapılandırma dosyasına yazılmaz ve depoya eklenmez.
 Zorunlu ve isteğe bağlı sütunların tam listesi için **[data/README.md](data/README.md)** dosyasına bakın.
 Bir tablo eksikse yalnızca o tabloya dayanan araçlar devre dışı kalır. Ajanlar bu durumu raporlarında
 "veri eksiklikleri" başlığı altında belirtir.
+
+### Verileri denetleme
+
+Analizden önce veri dizinini denetleyin. Denetim, model çağrısı yapmaz ve saniyeler içinde biter:
+
+```bash
+export-intel validate-data                       # settings.yaml → data_dir
+export-intel validate-data --data-dir veri/2026  # belirli bir dizin
+export-intel validate-data --json                # makine tarafından okunabilir çıktı
+export-intel validate-data --strict              # uyarılarda da hata koduyla çıkar (CI için)
+```
+
+| Denetim | Örnek |
+|---|---|
+| Şema | Eksik zorunlu sütunlar, okunamayan dosyalar, boş tablolar |
+| Tür dönüşümü | Tarih/sayı olarak okunamayan değerler (`31/02/2026`, `abc`) ve boş zorunlu hücreler |
+| Tekrar | Birincil anahtarı tekrarlayan satırlar (ör. aynı `customer_id`) |
+| Referans | Satıştaki müşteri/ürün kodlarının ana verilerde bulunmaması |
+| İş kuralları | Sıfır/negatif miktar, vade tarihi faturadan önce, sıfır kur, aralık dışı olasılık |
+| Kapsam | Satış geçmişi uzunluğu, maliyeti bulunmayan ürünler, kuru bulunmayan para birimleri |
+
+Hatalar giderilmeden analiz çalıştırılabilir; ancak ilgili araçlar eksik veya yanlış sonuç üretebilir. Çıkış kodu
+hata varsa `1`, yoksa `0` olur.
 
 ## Yapılandırma
 
@@ -299,7 +353,12 @@ export-intel workflows       # hazır iş akışlarını listeler
 export-intel mcp-servers     # yapılandırılmış MCP sunucularını listeler
 export-intel mcp-tools       # sunuculara bağlanır ve ajanların göreceği araçları listeler
 export-intel mcp-tools --server finance --server fx
+export-intel reports         # rapor arşivindeki önceki çalıştırmalar
+export-intel reports 20261216-093015-a1b2c3   # bir çalıştırmanın özeti
 ```
+
+Veri komutları (`sample-data`, `validate-data`) için [Hızlı başlangıç](#hızlı-başlangıç-örnek-veriyle) ve
+[Verileri denetleme](#verileri-denetleme) bölümlerine bakın.
 
 ### Tek bir ajan
 
@@ -452,6 +511,9 @@ Her ajan raporu şu bölümleri içerir:
 `reports` MCP sunucusu bu arşivi okur. Yönetici Özeti ajanı, önceki dönemin raporunu bulup önerilerin durumunu
 ve göstergelerdeki değişimi karşılaştırır.
 
+Arşive komut satırından da bakılabilir: `export-intel reports` son çalıştırmaları (tür, başlık, dönem, tamamlanan
+ajan sayısı) listeler; `export-intel reports <run_id>` çalıştırmanın `summary.md` özetini gösterir.
+
 ## MCP sunucularını bağımsız çalıştırma
 
 Sunucular varsayılan olarak orkestratör tarafından stdio üzerinden başlatılır. İsterseniz bir sunucuyu ayrı
@@ -518,10 +580,37 @@ Ajana özel tarih veya parametre bağlamı eklemek için `extra_context(self, re
   ile başlatın). Ardından sunucuyu `config/mcp_servers.yaml` dosyasına ekleyin ve ilgili ajanların
   `mcp_servers` listesine yazın.
 
+## Testler ve geliştirme
+
+```bash
+pip install -e ".[dev]"
+pytest                          # tüm testler
+pytest -m "not integration"     # MCP alt süreçlerini başlatan testler hariç (daha hızlı)
+ruff check src tests            # statik kontrol
+```
+
+Testler Claude API'sine istek göndermez ve kimlik bilgisi gerektirmez. Örnek veri üreteci her test
+oturumunda deterministik bir veri seti oluşturur; model yanıtları ve MCP bağlantıları sahte (fake) nesnelerle
+simüle edilir.
+
+| Test dosyası | Kapsam |
+|---|---|
+| `test_data_layer.py`, `test_validation.py`, `test_sample_data.py` | Veri okuma/normalizasyon, marj hesapları, veri denetimi, örnek veri üreteci |
+| `test_mcp_tools.py`, `test_report_store.py`, `test_tool_catalog.py` | 55 MCP aracının tamamı, hesap doğrulamaları, araç şemaları ve ajan talimatlarındaki araç referansları |
+| `test_agent_loop.py`, `test_llm.py` | Araç kullanım döngüsü, girdi doğrulama, araç bütçesi, `max_tokens`/reddetme/hata durumları, istek oluşturma |
+| `test_orchestrator.py`, `test_scheduling.py`, `test_registry_workflows.py` | Bağımlılık sırası, paralellik sınırı, sentez, planlayıcı, iş akışları |
+| `test_cli.py`, `test_config.py`, `test_reporting.py`, `test_schemas.py` | Komut satırı, yapılandırma, Markdown/JSON raporlar ve rapor arşivi |
+| `test_mcp_integration.py` | Gerçek MCP sunucularının stdio alt süreci olarak başlatılması (`integration` işaretli) |
+
+GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) her push ve pull request'te Ruff
+kontrolünü, Linux'ta Python 3.10–3.13 ve Windows'ta Python 3.12 ile test paketini ve bir CLI duman testini
+(örnek veri üretimi + `validate-data --strict`) çalıştırır.
+
 ## Proje yapısı
 
 ```text
 ihracat-satis-zekasi/
+├── .github/workflows/ci.yml    # GitHub Actions: lint + test matrisi + CLI duman testi
 ├── config/
 │   ├── settings.yaml           # şirket, model, orkestratör ve ajan ayarları
 │   ├── mcp_servers.yaml        # MCP sunucu tanımları
@@ -533,6 +622,7 @@ ihracat-satis-zekasi/
 │   ├── config.py               # YAML yapılandırma modelleri
 │   ├── llm.py                  # Claude istemcisi (streaming, structured outputs, caching, fallback)
 │   ├── schemas.py              # rapor, plan, parametre ve sonuç modelleri
+│   ├── sample_data.py          # deterministik sentetik veri seti üreteci (sample-data)
 │   ├── agents/
 │   │   ├── base.py             # BaseAgent: istem, araç kullanım döngüsü, rapor ayrıştırma
 │   │   ├── registry.py         # ajan kayıt defteri
@@ -545,8 +635,10 @@ ihracat-satis-zekasi/
 │   ├── mcp_client/
 │   │   └── manager.py          # MCP bağlantı yöneticisi (stdio + streamable HTTP)
 │   ├── mcp_servers/            # 10 özel MCP sunucusu
-│   ├── data/                   # veri deposu, filtreler, marj hesapları
-│   └── reporting/              # Markdown/JSON rapor yazıcı
+│   ├── data/                   # veri deposu, şema, filtreler, marj hesapları, veri denetimi
+│   └── reporting/              # Markdown/JSON rapor yazıcı ve rapor arşivi okuyucu
+├── tests/                      # pytest test paketi (sahte Claude/MCP + örnek veri)
+├── CHANGELOG.md
 ├── pyproject.toml
 └── requirements.txt
 ```
@@ -555,6 +647,8 @@ ihracat-satis-zekasi/
 
 - Ajan raporları, veri setindeki kayıtlara ve modelin yorumuna dayanır. Mevzuat, teşvik ve kur korunması
   gibi konulardaki öneriler karar desteği amaçlıdır; uygulama öncesinde ilgili uzmanlarla teyit edilmelidir.
+- `sample-data` ile üretilen veriler sentetiktir ve yalnızca deneme amaçlıdır; mevzuat ve teşvik tablolarındaki
+  değerler gerçek oranları yansıtmaz.
 - Model ve efor seviyesi, maliyet ile analiz derinliği arasındaki dengeyi belirler.
   - Kapsamlı iş akışlarında (`full_analysis`) çok sayıda model isteği yapılır.
   - Daha hafif kullanım için `settings.yaml` içinde `default_effort: low` ayarlanabilir.

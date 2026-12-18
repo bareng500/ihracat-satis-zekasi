@@ -3,6 +3,17 @@
 Bu dizin, ajanların MCP sunucuları üzerinden eriştiği şirket verilerini içerir. Gerçek veri dosyaları
 `.gitignore` ile depo dışında tutulur; yalnızca bu açıklama dosyası depoda yer alır.
 
+Bu sözlüğe uygun, tüm tabloları içeren sentetik bir örnek veri seti üretmek ve verilerinizi denetlemek için:
+
+```bash
+export-intel sample-data --output data      # örnek veri (csv; --format parquet|xlsx da desteklenir)
+export-intel validate-data --data-dir data  # şema, tür, tekrar, referans ve kapsam denetimi
+```
+
+Kendi verilerinizi hazırlarken örnek dosyaları şablon olarak kullanabilirsiniz. `validate-data`, aşağıdaki
+zorunlu sütunları, birincil anahtar tekrarlarını (ör. aynı `customer_id` iki kez) ve tablolar arası
+referansları (ör. `sales.customer_id` → `customers.customer_id`) kontrol eder.
+
 ## Genel kurallar
 
 - Her tablo `<tablo_adı>.parquet`, `<tablo_adı>.csv` veya `<tablo_adı>.xlsx` olarak aranır (bu öncelik sırasıyla).
