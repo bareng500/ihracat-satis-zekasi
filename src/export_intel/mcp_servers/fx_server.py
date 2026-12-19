@@ -4,9 +4,9 @@ from typing import Literal
 
 import numpy as np
 import pandas as pd
-from mcp.server.mcpserver import MCPServer
 
 from export_intel.mcp_servers._common import (
+    ExportMCPServer,
     add_period,
     apply_sales_filters,
     as_list,
@@ -18,7 +18,7 @@ from export_intel.mcp_servers._common import (
     store,
 )
 
-mcp = MCPServer(
+mcp = ExportMCPServer(
     "fx",
     instructions=(
         "Döviz kurları ve kur riski: dönemsel kurlar, yıllıklandırılmış volatilite, fatura ve alacak "

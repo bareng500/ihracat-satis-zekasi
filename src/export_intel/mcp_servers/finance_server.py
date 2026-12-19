@@ -4,9 +4,9 @@ from typing import Literal
 
 import numpy as np
 import pandas as pd
-from mcp.server.mcpserver import MCPServer
 
 from export_intel.mcp_servers._common import (
+    ExportMCPServer,
     apply_sales_filters,
     envelope,
     filter_values,
@@ -20,7 +20,7 @@ from export_intel.mcp_servers._common import (
     store,
 )
 
-mcp = MCPServer(
+mcp = ExportMCPServer(
     "finance",
     instructions=(
         "Finans ve maliyet muhasebesi verileri: ürün ve müşteri bazında brüt kâr ve katkı payı "

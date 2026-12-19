@@ -8,11 +8,9 @@ import json
 import re
 from pathlib import Path
 
-from mcp.server.mcpserver import MCPServer
+from export_intel.mcp_servers._common import ExportMCPServer, envelope, reports_dir, run_server
 
-from export_intel.mcp_servers._common import envelope, reports_dir, run_server
-
-mcp = MCPServer(
+mcp = ExportMCPServer(
     "reports",
     instructions=(
         "Önceki analiz çalıştırmalarının arşivi. Dönemler arası karşılaştırma, önceki önerilerin takibi "

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -82,6 +83,8 @@ class DataStore:
         self.data_dir = Path(data_dir)
         self._cache: dict[str, pd.DataFrame] = {}
         self._enriched_sales: pd.DataFrame | None = None
+        # MCP SDK 2.x senkron araçları iş parçacıklarında eşzamanlı çalıştırır; ilk yükleme tek seferde yapılır.
+        self._lock = threading.RLock()
 
     # ------------------------------------------------------------------ dosyalar
 
@@ -103,21 +106,26 @@ class DataStore:
 
     def table(self, name: str) -> pd.DataFrame:
         """Tabloyu döndürür. Dönen çerçeve üzerinde yeni sütun eklemek önbelleği etkilemez."""
-        if name not in self._cache:
-            self._cache[name] = self._load(name)
-        return self._cache[name].copy(deep=False)
+        with self._lock:
+            if name not in self._cache:
+                self._cache[name] = self._load(name)
+            frame = self._cache[name]
+        return frame.copy(deep=False)
 
     def preload(self, name: str, frame: pd.DataFrame) -> None:
         """Önceden okunup normalleştirilmiş bir tabloyu önbelleğe koyar (dosya yeniden okunmaz)."""
         self._spec(name)
-        self._cache[name] = frame
-        self._enriched_sales = None
+        with self._lock:
+            self._cache[name] = frame
+            self._enriched_sales = None
 
     def sales(self) -> pd.DataFrame:
         """Ürün ve müşteri nitelikleriyle zenginleştirilmiş satış tablosu."""
-        if self._enriched_sales is None:
-            self._enriched_sales = self._build_enriched_sales()
-        return self._enriched_sales.copy(deep=False)
+        with self._lock:
+            if self._enriched_sales is None:
+                self._enriched_sales = self._build_enriched_sales()
+            frame = self._enriched_sales
+        return frame.copy(deep=False)
 
     def _spec(self, name: str) -> TableSpec:
         try:

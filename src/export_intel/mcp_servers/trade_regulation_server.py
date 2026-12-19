@@ -5,9 +5,9 @@ import re
 
 import numpy as np
 import pandas as pd
-from mcp.server.mcpserver import MCPServer
 
 from export_intel.mcp_servers._common import (
+    ExportMCPServer,
     apply_sales_filters,
     as_list,
     envelope,
@@ -18,7 +18,7 @@ from export_intel.mcp_servers._common import (
     store,
 )
 
-mcp = MCPServer(
+mcp = ExportMCPServer(
     "trade",
     instructions=(
         "Dış ticaret mevzuatı verileri: ürünlerin GTİP (HS) kodları, hedef ülke gümrük vergileri "

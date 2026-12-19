@@ -3,9 +3,9 @@
 
 import numpy as np
 import pandas as pd
-from mcp.server.mcpserver import MCPServer
 
 from export_intel.mcp_servers._common import (
+    ExportMCPServer,
     envelope,
     filter_values,
     records,
@@ -14,7 +14,7 @@ from export_intel.mcp_servers._common import (
     store,
 )
 
-mcp = MCPServer(
+mcp = ExportMCPServer(
     "inventory",
     instructions=(
         "Stok ve üretim verileri: depo bazında eldeki/rezerve/yoldaki stok, satış hızına göre stok gün "

@@ -2,10 +2,10 @@
 
 import numpy as np
 import pandas as pd
-from mcp.server.mcpserver import MCPServer
 
 from export_intel.data.metrics import LOGISTICS_COST_COLUMNS
 from export_intel.mcp_servers._common import (
+    ExportMCPServer,
     envelope,
     filter_dates,
     filter_values,
@@ -17,7 +17,7 @@ from export_intel.mcp_servers._common import (
     store,
 )
 
-mcp = MCPServer(
+mcp = ExportMCPServer(
     "logistics",
     instructions=(
         "Sevkiyat ve lojistik verileri: navlun, sigorta, gümrük ve diğer lojistik maliyetleri; kg ve "

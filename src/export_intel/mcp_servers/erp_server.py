@@ -3,9 +3,9 @@
 from typing import Literal
 
 import pandas as pd
-from mcp.server.mcpserver import MCPServer
 
 from export_intel.mcp_servers._common import (
+    ExportMCPServer,
     PERIOD_FREQUENCIES,
     add_period,
     apply_sales_filters,
@@ -21,7 +21,7 @@ from export_intel.mcp_servers._common import (
     summarize_sales,
 )
 
-mcp = MCPServer(
+mcp = ExportMCPServer(
     "erp",
     instructions=(
         "Şirketin ERP sistemindeki ihracat satış faturası satırlarına, ürün kataloğuna ve satış "

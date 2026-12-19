@@ -8,11 +8,14 @@ import re
 import sys
 
 import jsonschema
+from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 import pytest
 from conftest import CONFIG_DIR
 
 from export_intel.agents.registry import AgentRegistry
 from export_intel.config import load_config
+from export_intel.data.store import DataNotAvailableError
+from export_intel.mcp_servers._common import ExportMCPServer
 
 #: Sunucu adı → (modül, beklenen araç sayısı)
 SERVERS = {
@@ -86,3 +89,31 @@ def test_every_agent_uses_known_servers() -> None:
     for spec in registry.specs():
         assert spec.mcp_servers, spec.name
         assert set(spec.mcp_servers) <= set(SERVERS), spec.name
+
+
+def test_anticipated_tool_errors_reach_the_model() -> None:
+    """MCP SDK 2.x beklenmeyen hataların metnini gizler; parametre/veri hataları ise modele iletilmelidir."""
+    server = ExportMCPServer("deneme")
+
+    @server.tool()
+    def boz(kind: str) -> dict:
+        """Test aracı."""
+        if kind == "value":
+            raise ValueError("Geçersiz gruplama boyutu 'renk'")
+        if kind == "lookup":
+            raise DataNotAvailableError("'shipments' tablosu bulunamadı")
+        raise RuntimeError("iç ayrıntı")
+
+    async def call(kind: str) -> ToolError:
+        with pytest.raises(ToolError) as info:
+            await server.call_tool("boz", {"kind": kind})
+        return info.value
+
+    value_error = asyncio.run(call("value"))
+    assert not isinstance(value_error, UnexpectedToolError)
+    assert str(value_error) == "Error executing tool boz: Geçersiz gruplama boyutu 'renk'"
+    assert "'shipments' tablosu bulunamadı" in str(asyncio.run(call("lookup")))
+
+    crash = asyncio.run(call("runtime"))
+    assert isinstance(crash, UnexpectedToolError)
+    assert "iç ayrıntı" not in str(crash)

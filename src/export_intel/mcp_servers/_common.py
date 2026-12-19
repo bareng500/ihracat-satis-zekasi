@@ -13,16 +13,19 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 
 from export_intel.data.filters import apply_sales_filters, as_list, filter_dates, filter_values
 from export_intel.data.metrics import margin_table, pct_change, safe_ratio, sales_with_costs, summarize_sales
 from export_intel.data.store import DataStore, configure_store, get_store
 
 __all__ = [
+    "ANTICIPATED_ERRORS",
     "DEFAULT_LIMIT",
     "PERIOD_FREQUENCIES",
     "SALES_DIMENSIONS",
+    "ExportMCPServer",
     "add_period",
     "apply_sales_filters",
     "as_list",
@@ -68,6 +71,29 @@ SALES_DIMENSIONS: dict[str, str] = {
 }
 
 _REPORTS_DIR = Path("reports")
+
+#: Araçların bilerek fırlattığı ve modelin okuyup düzeltebileceği hatalar: geçersiz parametre, bilinmeyen
+#: boyut/para birimi, eksik tablo veya sütun (``DataSchemaError`` / ``DataNotAvailableError`` dahil).
+ANTICIPATED_ERRORS: tuple[type[Exception], ...] = (ValueError, LookupError)
+
+
+class ExportMCPServer(MCPServer):
+    """Projenin MCP sunucuları için ``MCPServer``.
+
+    MCP SDK 2.x, araçtan ``ToolError`` dışında yükselen hataların metnini istemciye göndermez; model yalnızca
+    ``Error executing tool <ad>`` görür. Araçlarımızdaki ``ValueError`` / ``LookupError`` mesajları ise modelin
+    parametresini düzeltmesi için yazılmış yönlendirmelerdir (ör. geçerli gruplama seçenekleri). Bu sınıf bu
+    hataları beklenen hata (``ToolError``) olarak iletir; diğer beklenmeyen hataların ayrıntısı sunucuda kalır.
+    """
+
+    async def call_tool(self, name: str, arguments: dict[str, Any], context: Context | None = None) -> Any:
+        try:
+            return await super().call_tool(name, arguments, context)
+        except UnexpectedToolError as exc:
+            cause = exc.__cause__
+            if isinstance(cause, ANTICIPATED_ERRORS):
+                raise ToolError(f"{exc}: {cause}") from cause
+            raise
 
 
 # ---------------------------------------------------------------------------

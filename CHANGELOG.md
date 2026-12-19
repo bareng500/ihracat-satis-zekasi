@@ -3,6 +3,29 @@
 Bu dosya projedeki önemli değişiklikleri listeler. Sürümler [Anlamsal Sürümleme](https://semver.org/lang/tr/)
 kurallarını izler.
 
+## [0.3.0] — 2026-12-19
+
+### Değişenler
+
+- **MCP Python SDK 2.x'e geçildi** (`mcp>=2.4,<3`).
+  - Sunucular `FastMCP` yerine `MCPServer` (`mcp.server.mcpserver`) kullanıyor. HTTP taşımada `--host` / `--port`
+    değerleri SDK 2.x'in beklediği gibi `run()` çağrısına aktarılıyor; komut satırı seçenekleri değişmedi.
+  - HTTP MCP sunucularına bağlantı, kaldırılan `streamablehttp_client` yerine `streamable_http_client` ve
+    `httpx2` istemcisiyle yapılıyor. `mcp_servers.yaml` içindeki `headers` ve önceki zaman aşımı değerleri
+    (30 sn bağlantı, 300 sn okuma) korunuyor.
+  - SDK 2.x'te senkron araç fonksiyonları ayrı iş parçacıklarında çalışır; araçlar artık birbirini beklemeden
+    paralel yanıt verebilir. `DataStore` önbelleği bu eşzamanlı çağrılara karşı kilitle korunuyor.
+  - SDK 2.x, `ToolError` dışındaki hataların mesajını modelden gizler. Sunucular bu yüzden `ExportMCPServer` alt
+    sınıfını kullanıyor: parametre ve veri hataları (`ValueError`, `LookupError`) eskisi gibi açıklayıcı mesajla
+    ajana iletiliyor, beklenmeyen hataların iç ayrıntıları ise gizli kalıyor.
+- **Python 3.11+ gerekiyor.** MCP SDK 2.x Python 3.10'u desteklemiyor (Python 3.10 Ekim 2026'da ömrünü
+  tamamladı). CI matrisi Python 3.11–3.14 oldu.
+- Yeni doğrudan bağımlılık: `httpx2>=2.5`; alt sınırlar yükseltildi: `pydantic>=2.12`, `anyio>=4.9`.
+
+### Eklenenler
+
+- `--transport streamable-http` ile başlatılan gerçek bir MCP sunucusuna HTTP üzerinden bağlanan entegrasyon testi.
+
 ## [0.2.0] — 2026-12-19
 
 ### Eklenenler

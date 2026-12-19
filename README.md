@@ -130,7 +130,7 @@ flowchart TB
 
 ## MCP sunucuları ve araçlar
 
-Tüm sunucular [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk) (FastMCP) ile yazılmıştır ve
+Tüm sunucular [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk) 2.x (`MCPServer`) ile yazılmıştır ve
 `src/export_intel/mcp_servers/` altındadır. Her araç `{"meta": {...}, "data": ...}` biçiminde JSON döndürür.
 `meta` alanı satır sayısı, kırpılma bilgisi ve notları içerir.
 
@@ -172,7 +172,7 @@ Tüm sunucular [MCP Python SDK](https://github.com/modelcontextprotocol/python-s
 
 ## Kurulum
 
-Gereksinimler: **Python 3.10+** ve bir Claude API hesabı.
+Gereksinimler: **Python 3.11+** (MCP Python SDK 2.x gereksinimi) ve bir Claude API hesabı.
 
 ```bash
 git clone https://github.com/bareng500/ihracat-satis-zekasi.git
@@ -576,7 +576,7 @@ Ajana özel tarih veya parametre bağlamı eklemek için `extra_context(self, re
 
 - **Mevcut sunucuya araç eklemek:** İlgili sunucu modülünde `@mcp.tool()` ile işaretli bir fonksiyon tanımlayın.
   Fonksiyonun tür ipuçları ve docstring'i, ajanların gördüğü araç şemasına ve açıklamasına dönüşür.
-- **Yeni sunucu eklemek:** `src/export_intel/mcp_servers/` altında bir FastMCP sunucusu oluşturun (`run_server(mcp)`
+- **Yeni sunucu eklemek:** `src/export_intel/mcp_servers/` altında bir `MCPServer` sunucusu oluşturun (`run_server(mcp)`
   ile başlatın). Ardından sunucuyu `config/mcp_servers.yaml` dosyasına ekleyin ve ilgili ajanların
   `mcp_servers` listesine yazın.
 
@@ -600,10 +600,10 @@ simüle edilir.
 | `test_agent_loop.py`, `test_llm.py` | Araç kullanım döngüsü, girdi doğrulama, araç bütçesi, `max_tokens`/reddetme/hata durumları, istek oluşturma |
 | `test_orchestrator.py`, `test_scheduling.py`, `test_registry_workflows.py` | Bağımlılık sırası, paralellik sınırı, sentez, planlayıcı, iş akışları |
 | `test_cli.py`, `test_config.py`, `test_reporting.py`, `test_schemas.py` | Komut satırı, yapılandırma, Markdown/JSON raporlar ve rapor arşivi |
-| `test_mcp_integration.py` | Gerçek MCP sunucularının stdio alt süreci olarak başlatılması (`integration` işaretli) |
+| `test_mcp_integration.py` | Gerçek MCP sunucularının stdio ve streamable HTTP ile alt süreç olarak başlatılması (`integration` işaretli) |
 
 GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) her push ve pull request'te Ruff
-kontrolünü, Linux'ta Python 3.10–3.13 ve Windows'ta Python 3.12 ile test paketini ve bir CLI duman testini
+kontrolünü, Linux'ta Python 3.11–3.14 ve Windows'ta Python 3.12 ile test paketini ve bir CLI duman testini
 (örnek veri üretimi + `validate-data --strict`) çalıştırır.
 
 ## Proje yapısı

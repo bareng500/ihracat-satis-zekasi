@@ -6,10 +6,10 @@ from typing import Literal
 
 import numpy as np
 import pandas as pd
-from mcp.server.mcpserver import MCPServer
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
 
 from export_intel.mcp_servers._common import (
+    ExportMCPServer,
     apply_sales_filters,
     as_list,
     envelope,
@@ -20,7 +20,7 @@ from export_intel.mcp_servers._common import (
     store,
 )
 
-mcp = MCPServer(
+mcp = ExportMCPServer(
     "analytics",
     instructions=(
         "İstatistiksel analiz araçları: Holt-Winters tabanlı satış tahmini (%80 güven aralığı ve geri test "
