@@ -23,6 +23,8 @@ kurallarını izler.
 - Alacak ve Kredi Risk, Müşteri Kayıp, Müşteri Segmentasyon, Stok ve Tedarik ile Talep ve Mevsimsellik ajanlarının
   talimatları yeni araçları kullanacak şekilde genişletildi.
 - CI duman testine `export-intel kpi` eklendi.
+- CI, kullanımdan kalkan Node.js 20 yerine Node.js 24 ile çalışan `actions/checkout@v5` ve
+  `actions/setup-python@v6` sürümlerine yükseltildi.
 
 ### Değişenler
 
