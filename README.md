@@ -41,8 +41,11 @@ teslim eder.
   pazar/ülke analizi, fiyatlandırma, kur riski, lojistik maliyeti, gümrük mevzuatı, rakip istihbaratı, stok ve
   tedarik, alacak riski, müşteri kaybı, anomali tespiti, ihracat teşvikleri, büyüme fırsatları, senaryo
   simülasyonu ve yönetici özeti.
-- **10 özel MCP sunucusu, 55 araç**: ERP, finans, CRM, döviz, lojistik, dış ticaret mevzuatı, pazar istihbaratı,
-  stok/üretim, analitik motoru (tahmin, mevsimsellik, anomali, esneklik, senaryo) ve rapor arşivi.
+- **10 özel MCP sunucusu, 58 araç**: ERP, finans (tahsilat tahmini dahil), CRM (kohort analizi dahil), döviz,
+  lojistik, dış ticaret mevzuatı, pazar istihbaratı, stok/üretim, analitik motoru (tahmin, mevsimsellik, anomali,
+  esneklik, senaryo, ABC-XYZ) ve rapor arşivi.
+- **Model çağrısı yapmadan gösterge panosu** (`export-intel kpi`): ciro, büyüme, marj, bütçe gerçekleşmesi,
+  alacak/DSO ve müşteri yoğunlaşması saniyeler içinde, önceki yılın aynı dönemiyle karşılaştırmalı.
 - **Orkestratör**:
   - Ajanları bağımlılık sırasına göre çalıştırır; birbirinden bağımsız ajanlar paralel çalışır.
   - Bir ajanın bulgularını, ona bağımlı ajanlara bağlam olarak aktarır.
@@ -116,9 +119,9 @@ flowchart TB
 | 10 | Lojistik ve Navlun Maliyet Analisti (`logistics_cost`) | Navlun maliyeti, hat ve taşıyıcı performansı, teslim şekli yükü | logistics, erp | – |
 | 11 | Gümrük ve Dış Ticaret Mevzuat Uzmanı (`trade_compliance`) | Gümrük vergisi yükü, STA fırsatları, kısıtlama kontrolleri | trade, erp | – |
 | 12 | Rakip İstihbarat Analisti (`competitor_intelligence`) | Rakip fiyat trendleri, fiyat endeksi, rekabet tehditleri | market, erp | – |
-| 13 | Stok ve Tedarik Planlama Uzmanı (`inventory_supply`) | Stok kapsama, kritik/fazla stok, kapasite-talep uyumu | inventory, erp, analytics | sales_forecast |
-| 14 | Alacak ve Kredi Risk Analisti (`credit_risk`) | Alacak yaşlandırma, ödeme davranışı, limit kullanımı, tahsilat önceliği | finance, crm, erp | – |
-| 15 | Müşteri Kayıp ve Elde Tutma Analisti (`churn_retention`) | Sipariş düşüşü sinyalleri, risk altındaki ciro, elde tutma planı | crm, erp, analytics | customer_segmentation |
+| 13 | Stok ve Tedarik Planlama Uzmanı (`inventory_supply`) | Stok kapsama, kritik/fazla stok, ABC-XYZ stok politikası, kapasite-talep uyumu | inventory, erp, analytics | sales_forecast |
+| 14 | Alacak ve Kredi Risk Analisti (`credit_risk`) | Alacak yaşlandırma, ödeme davranışı, limit kullanımı, tahsilat önceliği ve takvimi | finance, crm, erp | – |
+| 15 | Müşteri Kayıp ve Elde Tutma Analisti (`churn_retention`) | Sipariş düşüşü sinyalleri, kohort elde tutma, risk altındaki ciro, elde tutma planı | crm, erp, analytics | customer_segmentation |
 | 16 | Anomali Tespit Uzmanı (`anomaly_detection`) | Olağandışı fiyat, iskonto, marj, hacim ve navlun hareketleri | erp, finance, logistics, analytics | – |
 | 17 | İhracat Teşvik ve Destek Uzmanı (`export_incentives`) | Teşvik programı eşleştirme, tahmini fayda | trade, erp, finance | – |
 | 18 | Büyüme Fırsatları Stratejisti (`growth_opportunity`) | Beyaz alan, yeni pazarlar, çapraz satış, 90 günlük plan | market, erp, crm, trade | market_country, customer_segmentation |
@@ -137,14 +140,14 @@ Tüm sunucular [MCP Python SDK](https://github.com/modelcontextprotocol/python-s
 | Sunucu | Modül | Araçlar |
 |---|---|---|
 | `erp` | `erp_server` | `get_data_coverage`, `get_sales_summary`, `get_sales_timeseries`, `compare_periods`, `get_top_entities`, `get_sales_transactions`, `get_product_catalog`, `get_price_volume_history` |
-| `finance` | `finance_server` | `get_product_margins`, `get_customer_margins`, `get_cost_structure`, `get_budget_vs_actual`, `get_receivables_aging`, `get_payment_behavior` |
-| `crm` | `crm_server` | `get_customers`, `get_customer_profile`, `get_rfm_metrics`, `get_pipeline`, `get_customer_activity`, `get_order_trend_signals` |
+| `finance` | `finance_server` | `get_product_margins`, `get_customer_margins`, `get_cost_structure`, `get_budget_vs_actual`, `get_receivables_aging`, `get_payment_behavior`, `get_collection_forecast` |
+| `crm` | `crm_server` | `get_customers`, `get_customer_profile`, `get_rfm_metrics`, `get_pipeline`, `get_customer_activity`, `get_order_trend_signals`, `get_cohort_retention` |
 | `fx` | `fx_server` | `get_fx_rates`, `get_fx_volatility`, `get_currency_exposure`, `convert_amount`, `get_fx_impact_on_revenue` |
 | `logistics` | `logistics_server` | `get_shipments`, `get_freight_cost_summary`, `get_lane_performance`, `get_incoterm_analysis` |
 | `trade` | `trade_regulation_server` | `get_product_hs_codes`, `get_tariff_rates`, `get_trade_agreements`, `check_trade_restrictions`, `get_export_incentives`, `get_tariff_exposure` |
 | `market` | `market_intel_server` | `get_competitor_prices`, `compare_price_position`, `get_market_size`, `get_market_share_estimate`, `get_market_attractiveness` |
 | `inventory` | `inventory_server` | `get_inventory_levels`, `get_stock_coverage`, `get_reorder_alerts`, `get_production_capacity` |
-| `analytics` | `analytics_server` | `forecast_sales` (Holt-Winters / Holt / mevsimsel naif, geri test MAPE), `analyze_seasonality`, `detect_anomalies` (robust z-skoru), `estimate_price_elasticity` (log-log regresyon), `run_scenario`, `compute_concentration` (HHI, Pareto) |
+| `analytics` | `analytics_server` | `forecast_sales` (Holt-Winters / Holt / mevsimsel naif, geri test MAPE), `analyze_seasonality`, `detect_anomalies` (robust z-skoru), `estimate_price_elasticity` (log-log regresyon), `run_scenario`, `compute_concentration` (HHI, Pareto), `classify_abc_xyz` (ciro payı × talep istikrarı) |
 | `reports` | `report_store_server` | `list_reports`, `get_report_summary`, `get_agent_report`, `get_latest_agent_report`, `search_reports` |
 
 **Kârlılık hesabı:**
@@ -155,6 +158,14 @@ Tüm sunucular [MCP Python SDK](https://github.com/modelcontextprotocol/python-s
 | Lojistik maliyeti | `shipments` tablosundan, fatura bazında satış tutarına orantılı olarak dağıtılır |
 | Brüt marj | Net satış − satılan malın maliyeti |
 | Katkı marjı | Brüt marj − lojistik maliyeti |
+
+**Yeni analiz araçlarının yöntemi:**
+
+| Araç | Yöntem |
+|---|---|
+| `finance__get_collection_forecast` | Beklenen tahsilat tarihi = vade + müşterinin son 12 ayda tahsil edilen faturalarındaki tutar ağırlıklı ortalama gecikmesi. Haftalık/aylık takvim; beklenen tarihi geçmiş (tahsilatı belirsiz) alacaklar ayrıca raporlanır. |
+| `crm__get_cohort_retention` | Müşteriler ilk sipariş çeyreğine/yılına göre kohortlanır; her dönem için sipariş veren müşteri oranı (logo elde tutma) ve ilk dönem cirosuna oran (net ciro elde tutma) ile kohort büyüklüğüyle ağırlıklı ortalama eğri. |
+| `analytics__classify_abc_xyz` | ABC: kümülatif ciro payı %80 / %95 eşikleri. XYZ: aylık miktarın değişim katsayısı (CV ≤ 0,5 X, ≤ 1,0 Y, üstü Z; satış olmayan aylar 0). Her sınıf için stok/tedarik politikası önerisi. |
 
 ## Hazır iş akışları
 
@@ -197,6 +208,7 @@ Kendi verilerinizi hazırlamadan önce platformu sentetik bir veri setiyle deney
 ```bash
 export-intel sample-data --output data          # 18 tabloluk, 36 aylık örnek ihracat verisi
 export-intel validate-data --data-dir data      # veri denetimi
+export-intel kpi --data-dir data                # gösterge panosu (Claude API gerekmez)
 export-intel run sales_performance              # ilk analiz (Claude API kimlik bilgisi gerekir)
 export-intel reports                            # rapor arşivi
 ```
@@ -359,6 +371,32 @@ export-intel reports 20261216-093015-a1b2c3   # bir çalıştırmanın özeti
 
 Veri komutları (`sample-data`, `validate-data`) için [Hızlı başlangıç](#hızlı-başlangıç-örnek-veriyle) ve
 [Verileri denetleme](#verileri-denetleme) bölümlerine bakın.
+
+### Gösterge panosu (model çağrısı yapmadan)
+
+`export-intel kpi`, Claude API'sine istek göndermeden veri dizininden temel yönetim göstergelerini hesaplar ve
+önceki yılın aynı dönemiyle karşılaştırır. Ajan çalıştırmadan önce hızlı bir durum tespiti veya günlük/haftalık
+izleme için kullanılabilir. Hesaplar MCP araçlarıyla aynı yardımcıları kullandığından rakamlar ajan raporlarıyla
+tutarlıdır.
+
+```bash
+export-intel kpi                                         # verideki son 12 ay (son fatura tarihine kadar)
+export-intel kpi --months 3 --country Almanya            # son 3 ay, yalnızca Almanya
+export-intel kpi --start 2026-01-01 --end 2026-06-30     # belirli dönem
+export-intel kpi --json > kpi.json                       # makine tarafından okunabilir çıktı
+```
+
+| Grup | Göstergeler | Gereken tablolar |
+|---|---|---|
+| Satış | Net satış, fatura sayısı, aktif ve yeni müşteri, ortalama fatura tutarı, ülke sayısı, iskonto oranı | `sales` |
+| Kârlılık | Brüt kâr, brüt marj, katkı marjı (lojistik sonrası) | `product_costs` veya `products.standard_cost_usd`; katkı marjı için `shipments` |
+| Bütçe | Bütçe hedefi ve gerçekleşme oranı (kısmi aylar gün oranında) | `budget` |
+| Alacak | Dönem sonu açık alacak, vadesi geçmiş oranı, 90+ gün gecikmiş alacak, DSO | `receivables` |
+| Yoğunlaşma | İlk 5 müşterinin payı, müşteri HHI | `sales` |
+
+Ayrıca en büyük pazarlar ve müşteriler yıllık değişimleriyle listelenir (`--top` ile sayısı değiştirilebilir).
+Eksik tablolara dayanan göstergeler atlanır; nedeni panonun altında not olarak belirtilir. Değişim sütununda
+oran göstergeleri puan farkı, diğerleri yüzde değişim olarak verilir ve olumlu/olumsuz yöne göre renklendirilir.
 
 ### Tek bir ajan
 
@@ -596,7 +634,8 @@ simüle edilir.
 | Test dosyası | Kapsam |
 |---|---|
 | `test_data_layer.py`, `test_validation.py`, `test_sample_data.py` | Veri okuma/normalizasyon, marj hesapları, veri denetimi, örnek veri üreteci |
-| `test_mcp_tools.py`, `test_report_store.py`, `test_tool_catalog.py` | 55 MCP aracının tamamı, hesap doğrulamaları, araç şemaları ve ajan talimatlarındaki araç referansları |
+| `test_mcp_tools.py`, `test_report_store.py`, `test_tool_catalog.py` | 58 MCP aracının tamamı, hesap doğrulamaları, araç şemaları ve ajan talimatlarındaki araç referansları |
+| `test_kpi.py` | Gösterge panosu: dönem seçimi, yıllık karşılaştırma, marj, bütçe oranlaması, alacak/DSO, filtreler, eksik tablolar |
 | `test_agent_loop.py`, `test_llm.py` | Araç kullanım döngüsü, girdi doğrulama, araç bütçesi, `max_tokens`/reddetme/hata durumları, istek oluşturma |
 | `test_orchestrator.py`, `test_scheduling.py`, `test_registry_workflows.py` | Bağımlılık sırası, paralellik sınırı, sentez, planlayıcı, iş akışları |
 | `test_cli.py`, `test_config.py`, `test_reporting.py`, `test_schemas.py` | Komut satırı, yapılandırma, Markdown/JSON raporlar ve rapor arşivi |
@@ -604,7 +643,7 @@ simüle edilir.
 
 GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) her push ve pull request'te Ruff
 kontrolünü, Linux'ta Python 3.11–3.14 ve Windows'ta Python 3.12 ile test paketini ve bir CLI duman testini
-(örnek veri üretimi + `validate-data --strict`) çalıştırır.
+(örnek veri üretimi + `validate-data --strict` + `kpi`) çalıştırır.
 
 ## Proje yapısı
 
@@ -623,6 +662,7 @@ ihracat-satis-zekasi/
 │   ├── llm.py                  # Claude istemcisi (streaming, structured outputs, caching, fallback)
 │   ├── schemas.py              # rapor, plan, parametre ve sonuç modelleri
 │   ├── sample_data.py          # deterministik sentetik veri seti üreteci (sample-data)
+│   ├── kpi.py                  # model çağrısı yapmadan gösterge panosu (kpi)
 │   ├── agents/
 │   │   ├── base.py             # BaseAgent: istem, araç kullanım döngüsü, rapor ayrıştırma
 │   │   ├── registry.py         # ajan kayıt defteri

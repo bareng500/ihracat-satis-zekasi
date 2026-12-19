@@ -141,6 +141,47 @@ def test_validate_data_reports_problems(invoke, make_store, tmp_path: Path) -> N
     assert "HATA" in output.text and "Veri dizini bulunamadı" in output.text
 
 
+def test_kpi_command(invoke, sample_dir: Path) -> None:
+    output = invoke("kpi", "--data-dir", sample_dir, "--top", "3")
+    assert output.exit_code == 0, output.text
+    for text in ("Gösterge panosu: 2025-12-01 →", "Net satış", "Brüt marj", "DSO", "En büyük pazarlar"):
+        assert text in output.text
+    assert "En büyük müşteriler" in output.text
+
+    output = invoke(
+        "kpi", "--data-dir", sample_dir, "--start", "2026-01-01", "--end", "2026-06-30", "--country", "Almanya", "--json"
+    )
+    assert output.exit_code == 0, output.text
+    payload = json.loads(output.stdout)
+    assert payload["period"] == {"start_date": "2026-01-01", "end_date": "2026-06-30"}
+    assert payload["previous_period"] == {"start_date": "2025-01-01", "end_date": "2025-06-30"}
+    assert payload["filters"]["countries"] == ["Almanya"]
+    assert [row["country"] for row in payload["top_countries"]] == ["Almanya"]
+    revenue = next(item for item in payload["kpis"] if item["key"] == "revenue_usd")
+    assert revenue["value"] > 0 and revenue["unit"] == "USD"
+
+
+@pytest.mark.parametrize(
+    ("args", "exit_code"),
+    [
+        (("--start", "2026-01-01"), 2),
+        (("--start", "2026-02-01", "--end", "2026-01-01"), 2),
+        (("--start", "2026-13-01", "--end", "2026-12-31"), 2),
+        (("--months", "0"), 2),
+        (("--country", "Japonya"), 1),
+    ],
+)
+def test_kpi_parameter_errors(invoke, sample_dir: Path, args: tuple[str, ...], exit_code: int) -> None:
+    output = invoke("kpi", "--data-dir", sample_dir, *args)
+    assert output.exit_code == exit_code, output.text
+
+
+def test_kpi_without_sales_table(invoke, tmp_path: Path) -> None:
+    output = invoke("kpi", "--data-dir", tmp_path)
+    assert output.exit_code == 1
+    assert "Göstergeler hesaplanamadı" in output.text and "sales" in output.text
+
+
 # ---------------------------------------------------------------------------
 # Rapor arşivi
 # ---------------------------------------------------------------------------

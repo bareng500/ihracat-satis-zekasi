@@ -4,6 +4,7 @@
 
     export-intel sample-data --output data
     export-intel validate-data
+    export-intel kpi --months 12
     export-intel agents
     export-intel run product_profitability --start 2026-01-01 --end 2026-06-30
     export-intel workflow monthly_review --country Almanya --country Fransa
@@ -565,6 +566,128 @@ def validate_data_command(
         _print_validation(report)
     if not report.ok or (strict and report.warnings):
         raise typer.Exit(1)
+
+
+TREND_STYLES = {"olumlu": "green", "olumsuz": "red"}
+
+
+def _format_kpi_value(value: Optional[float], unit: str) -> str:
+    if value is None:
+        return "-"
+    if unit == "%":
+        return f"%{value:.1f}"
+    if unit == "USD":
+        return f"{value:,.0f} USD"
+    if unit == "gün":
+        return f"{value:.0f} gün"
+    return f"{value:,.0f}"
+
+
+def _format_kpi_change(kpi: Any) -> str:
+    change = kpi.change
+    if change is None:
+        return "-"
+    text = f"{change:+.1f} puan" if kpi.unit == "%" else f"{'+' if change >= 0 else '-'}%{abs(change):.1f}"
+    style = TREND_STYLES.get(kpi.trend or "")
+    return f"[{style}]{text}[/{style}]" if style else text
+
+
+def _print_kpis(snapshot: Any) -> None:
+    filters = [*snapshot.filters.get("countries", []), *snapshot.filters.get("product_categories", [])]
+    title = f"Gösterge panosu: {snapshot.start_date} → {snapshot.end_date}"
+    if filters:
+        title += f" ({', '.join(filters)})"
+    table = Table(title=escape(title))
+    table.add_column("Grup", style="dim")
+    table.add_column("Gösterge", style="bold")
+    table.add_column("Bu dönem", justify="right")
+    table.add_column(f"Önceki yıl ({snapshot.previous_start_date} → {snapshot.previous_end_date})", justify="right")
+    table.add_column("Değişim", justify="right")
+    group = None
+    for kpi in snapshot.kpis:
+        table.add_row(
+            kpi.group if kpi.group != group else "",
+            kpi.label,
+            _format_kpi_value(kpi.value, kpi.unit),
+            _format_kpi_value(kpi.previous, kpi.unit),
+            _format_kpi_change(kpi),
+        )
+        group = kpi.group
+    console.print(table)
+
+    for heading, rows, key, label in (
+        ("En büyük pazarlar", snapshot.top_countries, "country", None),
+        ("En büyük müşteriler", snapshot.top_customers, "customer_id", "customer_name"),
+    ):
+        if not rows:
+            continue
+        top = Table(title=heading)
+        top.add_column("Pazar" if key == "country" else "Müşteri", style="bold cyan")
+        top.add_column("Ciro (USD)", justify="right")
+        top.add_column("Pay", justify="right")
+        top.add_column("Yıllık değişim", justify="right")
+        for row in rows:
+            name = row[key] if label is None or not row.get(label) else f"{row[label]} ({row[key]})"
+            change = row.get("change_pct")
+            top.add_row(
+                escape(name),
+                _format_kpi_value(row.get("revenue_usd"), "adet"),
+                _format_kpi_value(row.get("share_pct"), "%"),
+                "-" if change is None else f"{'+' if change >= 0 else '-'}%{abs(change):.1f}",
+            )
+        console.print(top)
+
+    for note in snapshot.notes:
+        console.print(f"[dim]Not: {escape(note)}[/dim]")
+
+
+@app.command("kpi")
+def kpi_command(
+    start: StartOption = None,
+    end: EndOption = None,
+    months: Annotated[
+        int, typer.Option("--months", "-m", min=1, max=120, help="Tarih verilmezse verideki son N takvim ayı.")
+    ] = 12,
+    country: CountryOption = None,
+    category: CategoryOption = None,
+    top: Annotated[int, typer.Option("--top", min=1, max=50, help="Listelenecek en büyük pazar/müşteri sayısı.")] = 5,
+    config_dir: ConfigDirOption = Path("config"),
+    data_dir: DataDirOption = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Sonucu JSON olarak yazdırır.")] = False,
+) -> None:
+    """Model çağrısı yapmadan temel göstergeleri hesaplar: ciro, büyüme, marj, bütçe, alacak ve yoğunlaşma.
+
+    Dönem verilmezse verideki son fatura tarihine kadar olan son N ay alınır ve önceki yılın aynı dönemiyle
+    karşılaştırılır.
+    """
+    from export_intel.kpi import compute_kpis
+
+    if (start is None) != (end is None):
+        raise typer.BadParameter("--start ve --end birlikte verilmelidir.", param_hint="--start/--end")
+    start_date = _parse_date(start, "--start") if start else None
+    end_date = _parse_date(end, "--end") if end else None
+    if start_date and end_date and start_date > end_date:
+        raise typer.BadParameter("Başlangıç tarihi bitiş tarihinden sonra olamaz.", param_hint="--start/--end")
+
+    directory = _cli_path(data_dir) if data_dir is not None else _load(config_dir, None, None).settings.data_dir
+    try:
+        snapshot = compute_kpis(
+            directory,
+            start_date=start_date,
+            end_date=end_date,
+            months=months,
+            countries=country,
+            product_categories=category,
+            top_n=top,
+        )
+    except (LookupError, ValueError) as exc:
+        console.print(f"[red]Göstergeler hesaplanamadı:[/red] {escape(str(exc.args[0] if exc.args else exc))}")
+        raise typer.Exit(1) from exc
+
+    if as_json:
+        typer.echo(json.dumps(snapshot.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        _print_kpis(snapshot)
 
 
 # ---------------------------------------------------------------------------

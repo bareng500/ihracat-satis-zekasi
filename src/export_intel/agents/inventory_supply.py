@@ -21,6 +21,9 @@ class InventorySupplyAgent(BaseAgent):
   dengeli / fazla) çıkar; stok değerinin duruma göre dağılımını özetle.
 - `inventory__get_reorder_alerts` ile yeniden sipariş noktasının altına düşen ürünleri listele ve
   yüksek cirolu ürünleri önceliklendir (`erp__get_top_entities`, dimension="product_id").
+- `analytics__classify_abc_xyz` ile ürünleri ciro payı (ABC) ve talep istikrarına (XYZ) göre sınıflandır;
+  stok kapsama bulgularını bu sınıflarla birlikte yorumla (ör. AX ürününde kritik stok acil, CZ ürününde
+  fazla stok eritilmeli) ve sınıf bazında emniyet stoğu / yenileme politikası öner.
 - Fazla ve atıl stoğu (kapsama > 180 gün) sermaye bağlama maliyetiyle birlikte değerlendir; eritme
   önerileri (kampanya, alternatif pazar, üretim planı revizyonu) sun.
 - `inventory__get_production_capacity` ile kapasite kullanım oranlarını incele; %90 üzerindeki darboğaz

@@ -1,5 +1,5 @@
 """Analitik motoru MCP sunucusu: satış tahmini, mevsimsellik, anomali tespiti, fiyat esnekliği,
-senaryo simülasyonu ve yoğunlaşma (konsantrasyon) analizi."""
+senaryo simülasyonu, yoğunlaşma (konsantrasyon) analizi ve ABC-XYZ portföy sınıflaması."""
 
 import warnings
 from typing import Literal
@@ -25,7 +25,8 @@ mcp = ExportMCPServer(
     instructions=(
         "İstatistiksel analiz araçları: Holt-Winters tabanlı satış tahmini (%80 güven aralığı ve geri test "
         "MAPE), aylık mevsimsellik endeksleri, robust z-skoru ile anomali tespiti, log-log regresyonla "
-        "fiyat esnekliği, fiyat/hacim/maliyet/navlun/kur şoku senaryoları ve HHI yoğunlaşma analizi."
+        "fiyat esnekliği, fiyat/hacim/maliyet/navlun/kur şoku senaryoları, HHI yoğunlaşma analizi ve "
+        "ürün portföyünün ABC-XYZ (ciro payı × talep istikrarı) sınıflaması."
     ),
 )
 
@@ -597,6 +598,127 @@ def compute_concentration(
         "entities_for_80pct_revenue": int((cumulative < 0.8).sum() + 1),
     }
     return envelope({"summary": summary, "rows": records(table, top_n)}, dimension=dimension)
+
+
+#: ABC-XYZ sınıflarına göre önerilen stok ve tedarik politikaları.
+ABC_XYZ_POLICIES: dict[str, str] = {
+    "AX": "Sürekli stok ve otomatik yenileme; düşük emniyet stoğu yeterli, stoksuz kalmaya izin verilmemeli.",
+    "AY": "Tahmine dayalı planlama, orta emniyet stoğu; mevsimsellik ve kampanya etkisi yakından izlenmeli.",
+    "AZ": "Müşteriyle ortak talep planı veya siparişe göre üretim; stok tutulacaksa yüksek emniyet stoğu.",
+    "BX": "Periyodik (ör. haftalık) yenileme, standart emniyet stoğu.",
+    "BY": "Periyodik gözden geçirme ve tahmine dayalı orta emniyet stoğu.",
+    "BZ": "Siparişe göre tedarik; stok tutmadan önce talep teyidi alınmalı.",
+    "CX": "Düşük stok, ekonomik sipariş miktarıyla toplu ve seyrek tedarik.",
+    "CY": "Minimum stok, seyrek gözden geçirme.",
+    "CZ": "Siparişe göre tedarik; portföyden çıkarma, minimum sipariş miktarı veya fiyat artışı değerlendirilmeli.",
+}
+
+
+@mcp.tool()
+def classify_abc_xyz(
+    start_date: str | None = None,
+    end_date: str | None = None,
+    countries: list[str] | None = None,
+    product_categories: list[str] | None = None,
+    abc_metric: Literal["revenue_usd", "quantity"] = "revenue_usd",
+    a_threshold_pct: float = 80.0,
+    b_threshold_pct: float = 95.0,
+    x_max_cv: float = 0.5,
+    y_max_cv: float = 1.0,
+    limit: int = 200,
+) -> dict:
+    """Ürün portföyünün ABC-XYZ sınıflaması. ABC: ürünler ciroya (veya miktara) göre büyükten küçüğe sıralanır;
+    kümülatif payın ilk a_threshold_pct'lik (varsayılan %80) kısmını oluşturan ürünler A, b_threshold_pct'ye
+    (%95) kadar olanlar B, kalanlar C. XYZ: aylık satış miktarının değişim katsayısı (CV = standart sapma /
+    ortalama; satış olmayan aylar 0 sayılır): CV ≤ x_max_cv X (istikrarlı), ≤ y_max_cv Y (dalgalı), üstü Z
+    (düzensiz). Sınıf matrisi (ürün sayısı, ciro payı ve önerilen stok/tedarik politikası) ile ürün listesi döner.
+    Stok politikası, emniyet stoğu ve portföy sadeleştirme kararları için kullanılır; XYZ için en az 3 ay gerekir."""
+    if not 0 < a_threshold_pct < b_threshold_pct <= 100:
+        raise ValueError("Eşikler 0 < a_threshold_pct < b_threshold_pct ≤ 100 olmalıdır.")
+    if not 0 < x_max_cv < y_max_cv:
+        raise ValueError("Eşikler 0 < x_max_cv < y_max_cv olmalıdır.")
+    if abc_metric not in METRIC_COLUMN:
+        raise ValueError(f"Geçersiz abc_metric. Seçenekler: {', '.join(METRIC_COLUMN)}")
+
+    frame = apply_sales_filters(store().sales(), start_date, end_date, countries, product_categories)
+    frame = frame[frame["invoice_date"].notna()]
+    if frame.empty:
+        return envelope({"summary": {}, "matrix": [], "rows": []}, notes=["Seçilen filtrelerle satış bulunamadı."])
+
+    first = pd.Period(start_date, "M") if start_date else frame["invoice_date"].min().to_period("M")
+    last = pd.Period(end_date, "M") if end_date else frame["invoice_date"].max().to_period("M")
+    months = [str(period) for period in pd.period_range(first, last, freq="M")]
+    monthly = (
+        frame.assign(_month=frame["invoice_date"].dt.to_period("M").astype(str))
+        .pivot_table(index="product_id", columns="_month", values="quantity", aggfunc="sum", fill_value=0)
+        .reindex(columns=months, fill_value=0)
+    )
+
+    table = frame.groupby("product_id").agg(revenue_usd=("net_amount_usd", "sum"), quantity=("quantity", "sum"))
+    for label in ("product_name", "product_category"):
+        if label in frame.columns:
+            table.insert(0 if label == "product_name" else 1, label, frame.groupby("product_id")[label].first())
+    value = table[abc_metric].clip(lower=0)
+    grand_total = float(value.sum())
+    if grand_total <= 0:
+        return envelope({"summary": {}, "matrix": [], "rows": []}, notes=["Seçilen filtrelerle pozitif satış bulunamadı."])
+
+    table = table.assign(_value=value).sort_values("_value", ascending=False)
+    share = table["_value"] * 100 / grand_total
+    previous = share.cumsum() - share
+    table["share_pct"] = share
+    table["cumulative_share_pct"] = share.cumsum()
+    table["abc_class"] = np.select(
+        [table["_value"] <= 0, previous < a_threshold_pct - 1e-9, previous < b_threshold_pct - 1e-9],
+        ["C", "A", "B"],
+        default="C",
+    )
+
+    quantities = monthly.reindex(table.index, fill_value=0)
+    mean = quantities.mean(axis=1)
+    table["avg_monthly_qty"] = mean
+    table["demand_cv"] = quantities.std(axis=1, ddof=0) / mean.where(mean > 0)
+    table["active_months"] = (quantities > 0).sum(axis=1)
+    notes = [f"Dönem: {months[0]} → {months[-1]} ({len(months)} ay); CV hesabında satış olmayan aylar 0 sayıldı."]
+    if len(months) >= 3:
+        table["xyz_class"] = np.select(
+            [table["demand_cv"].isna(), table["demand_cv"] <= x_max_cv, table["demand_cv"] <= y_max_cv],
+            ["Z", "X", "Y"],
+            default="Z",
+        )
+        table["class"] = table["abc_class"] + table["xyz_class"]
+    else:
+        table["xyz_class"] = None
+        table["class"] = table["abc_class"]
+        notes.append("XYZ sınıflaması için en az 3 aylık dönem gerekir; yalnızca ABC sınıfı verildi.")
+
+    matrix = (
+        table.groupby("class")
+        .agg(products=("_value", "size"), revenue_usd=("revenue_usd", "sum"), quantity=("quantity", "sum"))
+        .reset_index()
+    )
+    total_revenue = table["revenue_usd"].sum()
+    matrix["revenue_share_pct"] = matrix["revenue_usd"] / total_revenue * 100 if total_revenue else np.nan
+    matrix["policy"] = matrix["class"].map(ABC_XYZ_POLICIES)
+    matrix = matrix.sort_values("class")
+
+    counts = table["abc_class"].value_counts()
+    summary = {
+        "months": len(months),
+        "products": len(table),
+        "abc_metric": abc_metric,
+        "a_products": int(counts.get("A", 0)),
+        "b_products": int(counts.get("B", 0)),
+        "c_products": int(counts.get("C", 0)),
+        "thresholds": {"a_pct": a_threshold_pct, "b_pct": b_threshold_pct, "x_max_cv": x_max_cv, "y_max_cv": y_max_cv},
+    }
+    rows = table.drop(columns=["_value"]).reset_index()
+    return envelope(
+        {"summary": summary, "matrix": records(matrix, None), "rows": records(rows, limit)},
+        total_rows=len(rows),
+        notes=notes,
+        period=f"{months[0]} → {months[-1]}",
+    )
 
 
 def main() -> None:

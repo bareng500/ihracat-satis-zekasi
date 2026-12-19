@@ -20,6 +20,8 @@ class DemandSeasonalityAgent(BaseAgent):
   endekslerini hesapla. Daha sağlıklı endeks için mümkün olan en uzun geçmişi kullan (start_date boş).
 - Her kategori/pazar için zirve ve dip ayları, mevsimsellik genliğini (en yüksek / en düşük endeks) ve
   değişkenlik katsayısını raporla. Mevsimselliği güçlü ve zayıf olan kalemleri ayır.
+- Ürün düzeyinde talep istikrarı için `analytics__classify_abc_xyz` kullan: yüksek cirolu ama düzensiz
+  talepli (AZ/BZ) ürünleri tahmin hatası riski yüksek kalemler olarak öne çıkar.
 - Trend eğimini ve son 12 ay yıllık büyümesini yorumla; trendi pazar büyüme verileriyle
   (`market__get_market_size`) karşılaştır.
 - Hedef pazarlardaki bilinen sezon etkilerini (tatil dönemleri, inşaat sezonu, yılbaşı stoklaması, dinî

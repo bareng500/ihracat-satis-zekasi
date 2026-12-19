@@ -70,12 +70,14 @@ TOOL_CALLS = {
     "finance.get_budget_vs_actual": lambda: finance.get_budget_vs_actual(START, END, group_by=["country", "quarter"]),
     "finance.get_receivables_aging": lambda: finance.get_receivables_aging(as_of_date=END),
     "finance.get_payment_behavior": lambda: finance.get_payment_behavior(START, END),
+    "finance.get_collection_forecast": lambda: finance.get_collection_forecast(as_of_date=END),
     "crm.get_customers": lambda: crm.get_customers(countries=["Almanya"]),
     "crm.get_customer_profile": lambda: crm.get_customer_profile("C001"),
     "crm.get_rfm_metrics": lambda: crm.get_rfm_metrics(as_of_date=END),
     "crm.get_pipeline": lambda: crm.get_pipeline(group_by="stage"),
     "crm.get_customer_activity": lambda: crm.get_customer_activity(start_date=START, end_date=END),
     "crm.get_order_trend_signals": lambda: crm.get_order_trend_signals(as_of_date=END, window_months=6),
+    "crm.get_cohort_retention": lambda: crm.get_cohort_retention(as_of_date=END),
     "fx.get_fx_rates": lambda: fx.get_fx_rates(["EUR", "GBP"], START, END),
     "fx.get_fx_volatility": lambda: fx.get_fx_volatility(start_date=START, end_date=END),
     "fx.get_currency_exposure": lambda: fx.get_currency_exposure(START, END),
@@ -112,6 +114,7 @@ TOOL_CALLS = {
         "EUR -%10", START, END, fx_shocks_pct={"EUR": -10}, logistics_cost_change_pct=25
     ),
     "analytics.compute_concentration": lambda: analytics.compute_concentration("customer", START, END),
+    "analytics.classify_abc_xyz": lambda: analytics.classify_abc_xyz(START, END),
 }
 
 
@@ -244,6 +247,57 @@ def test_market_attractiveness_marks_white_space(sample_store) -> None:
     absent = {row["country"] for row in data if not row["present"]}
     assert {"Kanada", "Romanya", "Fas"} <= absent
     assert all(0 <= row["attractiveness_score"] <= 100 for row in data)
+
+
+def test_collection_forecast_reconciles_with_aging(sample_store) -> None:
+    data = unwrap(finance.get_collection_forecast(as_of_date=END, horizon_periods=12))
+    summary, schedule = data["summary"], data["schedule"]
+    assert len(schedule) == 12
+    assert schedule[0]["start_date"] == "2026-12-01"
+    scheduled = sum(row["expected_collection_usd"] for row in schedule)
+    assert scheduled == pytest.approx(summary["expected_in_horizon_usd"], rel=1e-6)
+    assert schedule[-1]["cumulative_usd"] == pytest.approx(scheduled, rel=1e-6)
+    parts = (
+        summary["expected_in_horizon_usd"]
+        + summary["beyond_horizon_usd"]
+        + summary["past_expected_date_usd"]
+        + summary["undated_usd"]
+    )
+    assert parts == pytest.approx(summary["total_open_usd"], rel=1e-6)
+    aging = unwrap(finance.get_receivables_aging(as_of_date=END, limit=1000))
+    assert summary["total_open_usd"] == pytest.approx(aging["totals_by_bucket"]["total_open_usd"], rel=1e-6)
+    # Örnek veride ödemeleri geciken müşteriler var: beklenen tarihi geçmiş alacak oluşmalı.
+    assert summary["past_expected_date_usd"] > 0
+
+
+def test_cohort_retention_covers_every_customer(sample_store) -> None:
+    data = unwrap(crm.get_cohort_retention(as_of_date=END, max_periods=6))
+    cohorts = data["cohorts"]
+    assert cohorts and all(row["customer_retention_pct"][0] == 100 for row in cohorts)
+    assert all(row["revenue_retention_pct"][0] == 100 for row in cohorts)
+    sales = sample_store.table("sales")
+    assert sum(row["customers"] for row in cohorts) == sales.loc[sales["invoice_date"] <= END, "customer_id"].nunique()
+    for row in cohorts:  # gözlemlenemeyen (gelecek) dönemler null olmalı
+        observed = row["observed_periods"]
+        assert None not in row["customer_retention_pct"][:observed]
+        assert row["customer_retention_pct"][observed:] == [None] * (6 - observed)
+    assert cohorts[0]["observed_periods"] == 6 and cohorts[0]["cohort"] == "2024Q2"
+    assert cohorts[-1]["observed_periods"] == min(row["observed_periods"] for row in cohorts)
+    curve = data["summary"]["average_curve"]
+    assert curve and all(0 <= point["customer_retention_pct"] <= 100 for point in curve)
+
+
+def test_abc_xyz_classes_are_consistent(sample_store) -> None:
+    data = unwrap(analytics.classify_abc_xyz(START, END, limit=1000))
+    rows = data["rows"]
+    assert data["summary"]["months"] == 12
+    assert sum(item["products"] for item in data["matrix"]) == len(rows) == data["summary"]["products"]
+    a_share = sum(row["share_pct"] for row in rows if row["abc_class"] == "A")
+    assert a_share >= 80 - 0.01
+    assert {row["abc_class"] for row in rows} <= {"A", "B", "C"}
+    assert {row["xyz_class"] for row in rows} <= {"X", "Y", "Z"}
+    assert all(item["policy"] for item in data["matrix"])
+    assert sum(item["revenue_share_pct"] for item in data["matrix"]) == pytest.approx(100.0, abs=0.01)
 
 
 # ---------------------------------------------------------------------------
@@ -482,6 +536,149 @@ def test_inventory_coverage_math(make_store) -> None:
     assert row["status"] == "Düşük (15-30 gün)"
     alerts = unwrap(inventory.get_reorder_alerts(as_of_date="2026-03-31"))
     assert alerts[0]["product_id"] == "P1"
+
+
+def _receivable(invoice: str, customer: str, invoice_date: str, due: str, amount: float, **paid) -> dict:
+    return {
+        "invoice_id": invoice,
+        "customer_id": customer,
+        "invoice_date": invoice_date,
+        "due_date": due,
+        "amount_usd": amount,
+        "paid_date": paid.get("paid_date"),
+        "paid_amount_usd": paid.get("paid_amount_usd"),
+    }
+
+
+@pytest.fixture
+def collection_store(make_store):
+    return make_store(
+        {
+            "receivables": [
+                # C1 geçmişte vadeden 10 gün sonra ödedi → ortalama gecikme 10 gün.
+                _receivable("I0", "C1", "2025-12-01", "2026-01-10", 100.0, paid_date="2026-01-20", paid_amount_usd=100.0),
+                _receivable("I2", "C1", "2026-02-01", "2026-03-05", 200.0),  # beklenen 15 Mart → 2. hafta
+                _receivable("I3", "C1", "2026-01-01", "2026-02-01", 300.0),  # beklenen 11 Şubat → tarihi geçmiş
+                _receivable("I4", "C2", "2026-02-15", "2026-05-30", 50.0),  # geçmişi yok → 30 Mayıs → ufuk sonrası
+                # as_of'tan sonra tahsil edilmiş: as_of günü açık sayılmalı ve geçmiş olarak kullanılmamalı.
+                _receivable("I5", "C2", "2026-02-20", "2026-03-02", 80.0, paid_date="2026-03-05", paid_amount_usd=80.0),
+            ],
+            "customers": [
+                {"customer_id": "C1", "customer_name": "Acme", "country": "Almanya"},
+                {"customer_id": "C2", "customer_name": "Globex", "country": "Fransa"},
+            ],
+        }
+    )
+
+
+def test_collection_forecast_weekly_schedule(collection_store) -> None:
+    result = finance.get_collection_forecast(as_of_date="2026-03-01", horizon_periods=4)
+    data = unwrap(result)
+    assert [row["expected_collection_usd"] for row in data["schedule"]] == [80.0, 200.0, 0.0, 0.0]
+    assert data["schedule"][1] == {
+        "period": "Hafta 2",
+        "start_date": "2026-03-09",
+        "end_date": "2026-03-15",
+        "expected_collection_usd": 200.0,
+        "invoice_count": 1,
+        "cumulative_usd": 280.0,
+    }
+    assert data["summary"] == {
+        "total_open_usd": 630.0,
+        "expected_in_horizon_usd": 280.0,
+        "beyond_horizon_usd": 50.0,
+        "past_expected_date_usd": 300.0,
+        "undated_usd": 0.0,
+        "customers": 2,
+        "customers_without_payment_history": 1,
+    }
+    customers = {row["customer_id"]: row for row in data["customers"]}
+    assert customers["C1"]["avg_delay_days"] == pytest.approx(10.0)
+    assert customers["C1"]["past_expected_date_usd"] == pytest.approx(300.0)
+    assert customers["C2"]["has_payment_history"] is False
+    assert any("tahsilat geçmişi yok" in note for note in result["meta"]["notes"])
+
+
+def test_collection_forecast_monthly_and_filters(collection_store) -> None:
+    data = unwrap(finance.get_collection_forecast(as_of_date="2026-03-01", frequency="month", horizon_periods=3))
+    assert [row["period"] for row in data["schedule"]] == ["2026-03", "2026-04", "2026-05"]
+    assert data["schedule"][0]["start_date"] == "2026-03-02"
+    assert [row["expected_collection_usd"] for row in data["schedule"]] == [280.0, 0.0, 50.0]
+
+    only_france = unwrap(finance.get_collection_forecast(as_of_date="2026-03-01", countries=["Fransa"]))
+    assert only_france["summary"]["total_open_usd"] == pytest.approx(130.0)
+    with pytest.raises(ValueError, match="horizon_periods"):
+        finance.get_collection_forecast(horizon_periods=0)
+
+
+def test_cohort_retention_math(make_store) -> None:
+    make_store(
+        {
+            "sales": [
+                _sale("I1", "2025-01-15", "C1", "P1", 1, 100.0),
+                _sale("I2", "2025-02-15", "C2", "P1", 1, 100.0),
+                _sale("I3", "2025-05-10", "C1", "P1", 1, 50.0),
+                _sale("I4", "2025-04-20", "C3", "P1", 1, 200.0),
+                _sale("I5", "2025-08-01", "C3", "P1", 1, 200.0),
+                _sale("I6", "2025-11-15", "C1", "P1", 1, 100.0),
+            ]
+        }
+    )
+    result = crm.get_cohort_retention(max_periods=5)
+    data = unwrap(result)
+    assert result["meta"]["as_of"] == "2025-11-15"
+    first, second = data["cohorts"]
+    assert first["cohort"] == "2025Q1" and first["customers"] == 2
+    assert first["customer_retention_pct"] == [100.0, 50.0, 0.0, 50.0, None]
+    assert first["revenue_retention_pct"] == [100.0, 25.0, 0.0, 50.0, None]
+    assert second["cohort"] == "2025Q2" and second["observed_periods"] == 3
+    assert second["customer_retention_pct"] == [100.0, 100.0, 0.0, None, None]
+    curve = data["summary"]["average_curve"]
+    assert [point["period_offset"] for point in curve] == [1, 2, 3]
+    assert curve[0]["customer_retention_pct"] == pytest.approx(200 / 3)  # (1 + 1) / (2 + 1)
+    assert curve[0]["revenue_retention_pct"] == pytest.approx(62.5)  # (50 + 200) / (200 + 200)
+    assert curve[2] == {"period_offset": 3, "cohorts": 1, "customer_retention_pct": 50.0, "revenue_retention_pct": 50.0}
+
+    yearly = unwrap(crm.get_cohort_retention(cohort_frequency="year", min_cohort_size=5))
+    assert yearly["cohorts"] == []
+    with pytest.raises(ValueError, match="max_periods"):
+        crm.get_cohort_retention(max_periods=1)
+
+
+def test_abc_xyz_classification(make_store) -> None:
+    sales = []
+    monthly_quantities = {  # ürün → (aylık miktarlar, toplam ciro)
+        "P1": ([10, 10, 10, 10], 600.0),  # A, CV 0 → X
+        "P2": ([10, 0, 10, 10], 250.0),  # A (kümülatif %80'i geçen ürün), CV 0,58 → Y
+        "P3": ([0, 0, 0, 20], 110.0),  # B, CV 1,73 → Z
+        "P4": ([5, 5, 5, 5], 40.0),  # C, X
+    }
+    for product, (quantities, revenue) in monthly_quantities.items():
+        active = [month for month, quantity in enumerate(quantities) if quantity]
+        for month in active:
+            day = f"2026-{month + 1:02d}-10"
+            sales.append(_sale(f"{product}-{month}", day, "C1", product, quantities[month], revenue / len(active)))
+    make_store({"sales": sales})
+
+    data = unwrap(analytics.classify_abc_xyz("2026-01-01", "2026-04-30"))
+    rows = {row["product_id"]: row for row in data["rows"]}
+    assert {product: row["class"] for product, row in rows.items()} == {"P1": "AX", "P2": "AY", "P3": "BZ", "P4": "CX"}
+    assert rows["P2"]["demand_cv"] == pytest.approx(0.5774, abs=1e-4)
+    assert rows["P3"]["active_months"] == 1
+    assert rows["P1"]["cumulative_share_pct"] == pytest.approx(60.0)
+    assert data["summary"]["a_products"] == 2 and data["summary"]["c_products"] == 1
+    matrix = {item["class"]: item for item in data["matrix"]}
+    assert matrix["AX"]["revenue_share_pct"] == pytest.approx(60.0)
+    assert "Siparişe göre" in matrix["BZ"]["policy"]
+
+    by_quantity = unwrap(analytics.classify_abc_xyz("2026-01-01", "2026-04-30", abc_metric="quantity"))
+    assert {row["product_id"]: row["abc_class"] for row in by_quantity["rows"]}["P1"] == "A"
+
+    short = analytics.classify_abc_xyz("2026-03-01", "2026-04-30")
+    assert unwrap(short)["rows"][0]["xyz_class"] is None
+    assert any("en az 3" in note for note in short["meta"]["notes"])
+    with pytest.raises(ValueError, match="a_threshold_pct"):
+        analytics.classify_abc_xyz(a_threshold_pct=95, b_threshold_pct=80)
 
 
 def test_missing_table_raises_clear_error(make_store) -> None:

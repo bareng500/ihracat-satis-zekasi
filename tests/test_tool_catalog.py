@@ -20,14 +20,14 @@ from export_intel.mcp_servers._common import ExportMCPServer
 #: Sunucu adı → (modül, beklenen araç sayısı)
 SERVERS = {
     "erp": ("export_intel.mcp_servers.erp_server", 8),
-    "finance": ("export_intel.mcp_servers.finance_server", 6),
-    "crm": ("export_intel.mcp_servers.crm_server", 6),
+    "finance": ("export_intel.mcp_servers.finance_server", 7),
+    "crm": ("export_intel.mcp_servers.crm_server", 7),
     "fx": ("export_intel.mcp_servers.fx_server", 5),
     "logistics": ("export_intel.mcp_servers.logistics_server", 4),
     "trade": ("export_intel.mcp_servers.trade_regulation_server", 6),
     "market": ("export_intel.mcp_servers.market_intel_server", 5),
     "inventory": ("export_intel.mcp_servers.inventory_server", 4),
-    "analytics": ("export_intel.mcp_servers.analytics_server", 6),
+    "analytics": ("export_intel.mcp_servers.analytics_server", 7),
     "reports": ("export_intel.mcp_servers.report_store_server", 5),
 }
 
@@ -46,7 +46,7 @@ def catalog() -> dict[str, dict]:
 
 
 def test_total_tool_count(catalog) -> None:
-    assert sum(len(tools) for tools in catalog.values()) == 55
+    assert sum(len(tools) for tools in catalog.values()) == 58
 
 
 @pytest.mark.parametrize("server", sorted(SERVERS))

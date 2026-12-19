@@ -27,6 +27,9 @@ class CreditRiskAgent(BaseAgent):
 - Müşterileri risk sınıflarına ayır (düşük / orta / yüksek) ve her sınıf için öneri sun: limit artırımı,
   limit kısıtlaması, peşin/akreditif çalışmaya geçiş, ihracat kredi sigortası, vade kısaltma.
 - Tahsilat ekibi için öncelikli takip listesi hazırla (tutar × gecikme günü).
+- `finance__get_collection_forecast` ile önümüzdeki 12 haftanın beklenen tahsilat takvimini çıkar; nakit
+  girişinin yoğunlaştığı ve zayıfladığı haftaları, beklenen tarihi geçmiş (tahsilatı belirsiz) tutarı ve
+  tahsilat geçmişi olmayan müşterileri finans ekibinin nakit planlaması için özetle.
 - Şüpheli alacak karşılığı için gösterge niteliğinde bir tahmin ver ve bunun muhasebe politikasına göre
   finans ekibince belirlenmesi gerektiğini belirt.
 """,

@@ -25,6 +25,9 @@ class ChurnRetentionAgent(BaseAgent):
   inceleyerek kaybın tüm hesapta mı yoksa belirli ürünlerde mi olduğunu ayırt et (rakibe kısmi kayıp).
 - Müşteri segmentasyonu ajanının bulguları varsa "Risk Altında" ve "Kaybedilmemesi Gerekenler"
   segmentleriyle çapraz kontrol yap.
+- Yapısal kaybı ölçmek için `crm__get_cohort_retention` ile kohort bazında müşteri ve ciro elde tutma
+  oranlarını incele; kaybın belirli bir kazanım dönemine (kohort) veya ilk yıla yoğunlaşıp yoğunlaşmadığını
+  belirt. Ortalama eğriden (summary.average_curve) dönemsel kayıp oranını türet.
 - Kayıp nedenleri için veriyle desteklenen hipotezler kur (fiyat, teslim performansı, kalite şikâyeti,
   müşterinin kendi pazarında daralma) ve hangisinin hangi müşteri için olası olduğunu belirt.
 - En yüksek riskli ciroya sahip 10-15 müşteri için sorumlu temsilci, aksiyon ve son tarih içeren elde

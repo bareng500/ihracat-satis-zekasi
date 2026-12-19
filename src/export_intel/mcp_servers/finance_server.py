@@ -1,10 +1,11 @@
-"""Finans MCP sunucusu: ürün/müşteri marjları, maliyet yapısı, bütçe ve alacaklar."""
+"""Finans MCP sunucusu: ürün/müşteri marjları, maliyet yapısı, bütçe, alacaklar ve tahsilat tahmini."""
 
 from typing import Literal
 
 import numpy as np
 import pandas as pd
 
+from export_intel.data.metrics import AGING_BUCKETS, open_receivables, payment_delays
 from export_intel.mcp_servers._common import (
     ExportMCPServer,
     apply_sales_filters,
@@ -24,12 +25,10 @@ mcp = ExportMCPServer(
     "finance",
     instructions=(
         "Finans ve maliyet muhasebesi verileri: ürün ve müşteri bazında brüt kâr ve katkı payı "
-        "(lojistik dahil), birim maliyet yapısı, bütçe-gerçekleşme ve alacak/tahsilat analizleri. "
-        "Tutarlar USD cinsindendir."
+        "(lojistik dahil), birim maliyet yapısı, bütçe-gerçekleşme, alacak/tahsilat analizleri ve "
+        "müşteri ödeme alışkanlığına dayalı tahsilat (nakit girişi) tahmini. Tutarlar USD cinsindendir."
     ),
 )
-
-AGING_BUCKETS = ["Vadesi gelmemiş", "1-30", "31-60", "61-90", "90+"]
 
 
 def _with_labels(frame: pd.DataFrame, columns: list[str]) -> list[str]:
@@ -54,20 +53,7 @@ def _first_row(frame: pd.DataFrame) -> dict:
 
 def _open_receivables(as_of: pd.Timestamp) -> pd.DataFrame:
     """``as_of`` tarihinde açık (tamamen tahsil edilmemiş) faturalar."""
-    receivables = store().table("receivables")
-    receivables = receivables[receivables["invoice_date"] <= as_of].copy()
-    paid = receivables["paid_amount_usd"].fillna(0) if "paid_amount_usd" in receivables.columns else 0.0
-    if "paid_date" in receivables.columns and isinstance(paid, pd.Series):
-        paid = paid.where(receivables["paid_date"].notna() & (receivables["paid_date"] <= as_of), 0.0)
-    receivables["open_usd"] = (receivables["amount_usd"] - paid).clip(lower=0)
-    receivables = receivables[receivables["open_usd"] > 0.01].copy()
-    receivables["days_overdue"] = (as_of - receivables["due_date"]).dt.days
-    receivables["aging_bucket"] = pd.cut(
-        receivables["days_overdue"],
-        bins=[-np.inf, 0, 30, 60, 90, np.inf],
-        labels=AGING_BUCKETS,
-    ).astype(str)
-    return receivables
+    return open_receivables(store().table("receivables"), as_of)
 
 
 def _attach_customers(frame: pd.DataFrame, countries: list[str] | None) -> pd.DataFrame:
@@ -376,6 +362,141 @@ def get_payment_behavior(
         {"dso_days": dso, "rows": records(behavior, limit)},
         total_rows=len(behavior),
         period=f"{start_date or 'başlangıç'} → {end_date or 'son'}",
+    )
+
+
+def _collection_periods(
+    as_of: pd.Timestamp, frequency: str, horizon: int
+) -> tuple[list[str], list[pd.Timestamp], list[pd.Timestamp]]:
+    """Tahsilat takviminin dönem etiketleri ile başlangıç/bitiş tarihleri (``as_of`` ertesi günden itibaren)."""
+    first_day = as_of + pd.Timedelta(days=1)
+    if frequency == "week":
+        starts = [first_day + pd.Timedelta(days=7 * i) for i in range(horizon)]
+        ends = [as_of + pd.Timedelta(days=7 * (i + 1)) for i in range(horizon)]
+        return [f"Hafta {i + 1}" for i in range(horizon)], starts, ends
+    periods = [first_day.to_period("M") + i for i in range(horizon)]
+    starts = [max(period.start_time, first_day) for period in periods]
+    ends = [period.end_time.normalize() for period in periods]
+    return [str(period) for period in periods], starts, ends
+
+
+def _collection_bucket(expected: pd.Series, as_of: pd.Timestamp, frequency: str) -> pd.Series:
+    """Beklenen tahsilat tarihinin takvimdeki dönem sırası (0'dan başlar); tarihi geçmişse veya yoksa NaN."""
+    days_ahead = (expected - as_of).dt.days
+    if frequency == "week":
+        index = np.ceil(days_ahead / 7) - 1
+    else:
+        first_month = (as_of + pd.Timedelta(days=1)).to_period("M")
+        index = (expected.dt.year - first_month.year) * 12 + (expected.dt.month - first_month.month)
+    return index.where(days_ahead > 0)
+
+
+@mcp.tool()
+def get_collection_forecast(
+    as_of_date: str | None = None,
+    frequency: Literal["week", "month"] = "week",
+    horizon_periods: int = 12,
+    history_months: int = 12,
+    customer_ids: list[str] | None = None,
+    countries: list[str] | None = None,
+    limit: int = 50,
+) -> dict:
+    """Tahsilat (nakit girişi) tahmini: as_of_date itibarıyla açık alacakların ne zaman tahsil edileceğini
+    müşterinin geçmiş ödeme alışkanlığına göre öngörür. Beklenen tarih = vade tarihi + müşterinin son
+    history_months ayda tahsil edilen faturalarındaki tutar ağırlıklı ortalama gecikmesi (erken ödeme negatif;
+    tahsilat geçmişi olmayan müşteride 0 gün). Haftalık (as_of_date ertesi günden itibaren 7 günlük dilimler)
+    veya aylık takvim, müşteri bazında beklenen tahsilatlar ve özet döner. Beklenen tarihi geçtiği hâlde tahsil
+    edilmemiş alacaklar takvime alınmaz, 'Beklenen tarihi geçmiş' olarak ayrıca raporlanır (tahsilatı belirsiz).
+    as_of_date verilmezse bugün kullanılır."""
+    if frequency not in ("week", "month"):
+        raise ValueError("Geçersiz frequency. Seçenekler: week, month")
+    if not 1 <= horizon_periods <= 104:
+        raise ValueError("horizon_periods 1 ile 104 arasında olmalıdır.")
+    if history_months < 1:
+        raise ValueError("history_months en az 1 olmalıdır.")
+
+    as_of = pd.Timestamp(as_of_date).normalize() if as_of_date else pd.Timestamp.today().normalize()
+    labels, starts, ends = _collection_periods(as_of, frequency, horizon_periods)
+    open_items = filter_values(_open_receivables(as_of), "customer_id", customer_ids)
+    open_items = _attach_customers(open_items, countries)
+
+    delays = payment_delays(store().table("receivables"), as_of, history_months)
+    open_items["avg_delay_days"] = open_items["customer_id"].map(delays)
+    open_items["has_payment_history"] = open_items["avg_delay_days"].notna()
+    open_items["avg_delay_days"] = open_items["avg_delay_days"].fillna(0.0)
+    open_items["expected_date"] = open_items["due_date"] + pd.to_timedelta(open_items["avg_delay_days"].round(), unit="D")
+    bucket = _collection_bucket(open_items["expected_date"], as_of, frequency)
+    open_items["collection_status"] = np.select(
+        [open_items["expected_date"].isna(), bucket.isna(), bucket < horizon_periods],
+        ["Tarihsiz", "Beklenen tarihi geçmiş", "Ufuk içinde"],
+        default="Ufuk sonrası",
+    )
+
+    in_horizon = open_items[open_items["collection_status"] == "Ufuk içinde"]
+    in_horizon_bucket = bucket.loc[in_horizon.index].astype(int)
+    amounts = in_horizon["open_usd"].groupby(in_horizon_bucket).sum()
+    counts = in_horizon["invoice_id"].groupby(in_horizon_bucket).nunique()
+    schedule = pd.DataFrame(
+        {
+            "period": labels,
+            "start_date": [day.date().isoformat() for day in starts],
+            "end_date": [day.date().isoformat() for day in ends],
+            "expected_collection_usd": [float(amounts.get(i, 0.0)) for i in range(horizon_periods)],
+            "invoice_count": [int(counts.get(i, 0)) for i in range(horizon_periods)],
+        }
+    )
+    schedule["cumulative_usd"] = schedule["expected_collection_usd"].cumsum()
+
+    by_status = open_items.groupby("collection_status")["open_usd"].sum()
+    summary = {
+        "total_open_usd": float(open_items["open_usd"].sum()),
+        "expected_in_horizon_usd": float(by_status.get("Ufuk içinde", 0.0)),
+        "beyond_horizon_usd": float(by_status.get("Ufuk sonrası", 0.0)),
+        "past_expected_date_usd": float(by_status.get("Beklenen tarihi geçmiş", 0.0)),
+        "undated_usd": float(by_status.get("Tarihsiz", 0.0)),
+        "customers": int(open_items["customer_id"].nunique()),
+        "customers_without_payment_history": int(
+            open_items.loc[~open_items["has_payment_history"], "customer_id"].nunique()
+        ),
+    }
+
+    customers = pd.DataFrame()
+    if not open_items.empty:
+        for status_name, column in (
+            ("Ufuk içinde", "expected_in_horizon_usd"),
+            ("Beklenen tarihi geçmiş", "past_expected_date_usd"),
+        ):
+            open_items[column] = open_items["open_usd"].where(open_items["collection_status"] == status_name, 0.0)
+        label_columns = [c for c in ("customer_id", "customer_name", "country") if c in open_items.columns]
+        customers = (
+            open_items.groupby(label_columns, dropna=False)
+            .agg(
+                open_usd=("open_usd", "sum"),
+                expected_in_horizon_usd=("expected_in_horizon_usd", "sum"),
+                past_expected_date_usd=("past_expected_date_usd", "sum"),
+                avg_delay_days=("avg_delay_days", "first"),
+                has_payment_history=("has_payment_history", "first"),
+                earliest_expected_date=("expected_date", "min"),
+            )
+            .reset_index()
+            .sort_values("open_usd", ascending=False)
+        )
+
+    notes = ["Beklenen tarih = vade tarihi + müşterinin tutar ağırlıklı ortalama ödeme gecikmesi."]
+    if summary["customers_without_payment_history"]:
+        notes.append(
+            f"{summary['customers_without_payment_history']} müşterinin son {history_months} ayda tahsilat "
+            "geçmişi yok; bu müşterilerin vade tarihinde ödeyeceği varsayıldı."
+        )
+    if summary["past_expected_date_usd"] > 0:
+        notes.append("Beklenen tarihi geçmiş alacaklar takvime alınmadı; tahsilatları belirsizdir.")
+    return envelope(
+        {"summary": summary, "schedule": records(schedule, None), "customers": records(customers, limit)},
+        total_rows=len(customers),
+        notes=notes,
+        as_of=as_of.date().isoformat(),
+        frequency=frequency,
+        history_months=history_months,
     )
 
 

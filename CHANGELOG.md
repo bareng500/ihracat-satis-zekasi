@@ -3,6 +3,32 @@
 Bu dosya projedeki önemli değişiklikleri listeler. Sürümler [Anlamsal Sürümleme](https://semver.org/lang/tr/)
 kurallarını izler.
 
+## [0.4.0] — 2026-12-19
+
+### Eklenenler
+
+- **Gösterge panosu komutu** (`export-intel kpi`): Claude API'sine istek göndermeden veri dizininden temel yönetim
+  göstergelerini hesaplar ve önceki yılın aynı dönemiyle karşılaştırır: net satış, fatura/aktif/yeni müşteri
+  sayısı, ortalama fatura tutarı, iskonto oranı, brüt ve katkı marjı, bütçe gerçekleşmesi (kısmi aylar gün
+  oranında), açık ve vadesi geçmiş alacak, DSO, müşteri yoğunlaşması (ilk 5 payı, HHI), en büyük pazar ve
+  müşteriler. Tarih verilmezse dönem verideki son fatura tarihinde biter. `--json` çıktısı ve ülke/kategori
+  filtreleri desteklenir; eksik tablolara dayanan göstergeler atlanıp not olarak belirtilir.
+- **3 yeni MCP aracı** (toplam 58):
+  - `finance__get_collection_forecast`: açık alacakların müşterinin geçmiş ödeme gecikmesine göre haftalık veya
+    aylık beklenen tahsilat takvimi; beklenen tarihi geçmiş (tahsilatı belirsiz) alacaklar ayrı raporlanır.
+  - `crm__get_cohort_retention`: ilk sipariş çeyreğine/yılına göre müşteri kohortlarının logo ve net ciro elde
+    tutma oranları ile ağırlıklı ortalama elde tutma eğrisi.
+  - `analytics__classify_abc_xyz`: ürün portföyünün ciro payı (ABC) × talep istikrarı (XYZ, aylık miktarın
+    değişim katsayısı) sınıflaması ve sınıf bazında stok/tedarik politikası önerileri.
+- Alacak ve Kredi Risk, Müşteri Kayıp, Müşteri Segmentasyon, Stok ve Tedarik ile Talep ve Mevsimsellik ajanlarının
+  talimatları yeni araçları kullanacak şekilde genişletildi.
+- CI duman testine `export-intel kpi` eklendi.
+
+### Değişenler
+
+- Açık alacak hesabı (`open_receivables`) ve müşteri ödeme gecikmesi (`payment_delays`) `export_intel.data.metrics`
+  modülüne taşındı; finans MCP sunucusu ve gösterge panosu aynı hesabı kullanıyor.
+
 ## [0.3.0] — 2026-12-19
 
 ### Değişenler

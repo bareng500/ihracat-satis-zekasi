@@ -58,5 +58,7 @@ jobs:
           export-intel --version
           export-intel sample-data --output demo-data --months 24
           export-intel validate-data --data-dir demo-data --strict
+          export-intel kpi --data-dir demo-data --months 6
+          export-intel kpi --data-dir demo-data --json > /dev/null
           export-intel agents
           export-intel workflows

@@ -1,4 +1,6 @@
-"""CRM MCP sunucusu: müşteri ana verisi, RFM, satış hunisi, aktiviteler ve sipariş trendleri."""
+"""CRM MCP sunucusu: müşteri ana verisi, RFM, satış hunisi, aktiviteler, sipariş trendleri ve kohort analizi."""
+
+from typing import Literal
 
 import numpy as np
 import pandas as pd
@@ -18,7 +20,8 @@ mcp = ExportMCPServer(
     "crm",
     instructions=(
         "CRM verileri: müşteri ana kartları, RFM (yenilik-sıklık-parasal değer) skorları, açık satış "
-        "fırsatları (huni), müşteri etkileşimleri ve müşteri bazında sipariş trendi sinyalleri."
+        "fırsatları (huni), müşteri etkileşimleri, müşteri bazında sipariş trendi sinyalleri ve ilk sipariş "
+        "dönemine göre müşteri kohortlarının elde tutma oranları."
     ),
 )
 
@@ -332,6 +335,125 @@ def get_order_trend_signals(
         total_rows=len(signals),
         as_of=as_of.date().isoformat(),
         window_months=window_months,
+    )
+
+
+def _period_number(dates: pd.Series, frequency: str) -> pd.Series:
+    """Tarihleri ardışık tamsayı dönem numarasına çevirir (çeyrek: yıl×4 + çeyrek-1, yıl: yıl)."""
+    if frequency == "quarter":
+        return dates.dt.year * 4 + dates.dt.quarter - 1
+    return dates.dt.year
+
+
+def _period_label(number: int, frequency: str) -> str:
+    return f"{number // 4}Q{number % 4 + 1}" if frequency == "quarter" else str(number)
+
+
+@mcp.tool()
+def get_cohort_retention(
+    cohort_frequency: Literal["quarter", "year"] = "quarter",
+    max_periods: int = 8,
+    as_of_date: str | None = None,
+    countries: list[str] | None = None,
+    min_cohort_size: int = 1,
+) -> dict:
+    """Müşteri kohort analizi: müşteriler ilk sipariş dönemlerine (çeyrek veya yıl) göre kohortlara ayrılır.
+    Her kohort için sonraki dönemlerde sipariş veren müşteri oranı (logo elde tutma, customer_retention_pct) ve
+    kohortun ilk dönem cirosuna göre ciro oranı (net ciro elde tutma, revenue_retention_pct) döner. Listelerin
+    i. elemanı kohortun i. dönemidir (0 = ilk sipariş dönemi = %100); henüz gözlemlenemeyen dönemler null'dır.
+    Özet, kohort büyüklüğüyle ağırlıklı ortalama elde tutma eğrisini verir. Yeni müşteri kazanımının ve
+    müşteri kaybının zaman içindeki değişimini ölçmek için kullanılır."""
+    if cohort_frequency not in ("quarter", "year"):
+        raise ValueError("Geçersiz cohort_frequency. Seçenekler: quarter, year")
+    if not 2 <= max_periods <= 40:
+        raise ValueError("max_periods 2 ile 40 arasında olmalıdır.")
+
+    sales = filter_values(store().sales(), "country", countries)
+    as_of = _as_of(as_of_date, sales)
+    sales = sales[(sales["invoice_date"] <= as_of) & sales["invoice_date"].notna()]
+    if sales.empty:
+        return envelope({"summary": {}, "cohorts": []}, total_rows=0, notes=["Seçilen filtrelerle satış bulunamadı."])
+
+    number = _period_number(sales["invoice_date"], cohort_frequency)
+    cohort = number.groupby(sales["customer_id"]).transform("min")
+    frame = pd.DataFrame(
+        {
+            "customer_id": sales["customer_id"],
+            "cohort": cohort,
+            "offset": number - cohort,
+            "revenue_usd": sales["net_amount_usd"],
+        }
+    )
+    frame = frame[frame["offset"] < max_periods]
+    active = frame.groupby(["cohort", "offset"])["customer_id"].nunique().unstack(fill_value=0)
+    revenue = frame.groupby(["cohort", "offset"])["revenue_usd"].sum().unstack(fill_value=0.0)
+    active = active.reindex(columns=range(max_periods), fill_value=0)
+    revenue = revenue.reindex(columns=range(max_periods), fill_value=0.0)
+    current = int(_period_number(pd.Series([as_of]), cohort_frequency).iloc[0])
+
+    rows = []
+    for cohort_number in active.index:
+        size = int(active.at[cohort_number, 0])
+        if size < min_cohort_size:
+            continue
+        observable = current - int(cohort_number)  # gözlemlenebilen son dönem (son dönem kısmi olabilir)
+        base_revenue = float(revenue.at[cohort_number, 0])
+        customer_retention: list[float | None] = []
+        revenue_retention: list[float | None] = []
+        for offset in range(max_periods):
+            if offset > observable:
+                customer_retention.append(None)
+                revenue_retention.append(None)
+                continue
+            customer_retention.append(active.at[cohort_number, offset] / size * 100)
+            revenue_retention.append(revenue.at[cohort_number, offset] / base_revenue * 100 if base_revenue > 0 else None)
+        rows.append(
+            {
+                "cohort": _period_label(int(cohort_number), cohort_frequency),
+                "customers": size,
+                "first_period_revenue_usd": base_revenue,
+                "observed_periods": min(observable, max_periods - 1) + 1,
+                "customer_retention_pct": customer_retention,
+                "revenue_retention_pct": revenue_retention,
+            }
+        )
+
+    curve = []
+    for offset in range(1, max_periods):
+        cohorts = [row for row in rows if row["customer_retention_pct"][offset] is not None]
+        if not cohorts:
+            break
+        customers = sum(row["customers"] for row in cohorts)
+        retained = sum(row["customer_retention_pct"][offset] * row["customers"] / 100 for row in cohorts)
+        base = sum(row["first_period_revenue_usd"] for row in cohorts)
+        kept = sum(
+            (row["revenue_retention_pct"][offset] or 0.0) * row["first_period_revenue_usd"] / 100 for row in cohorts
+        )
+        curve.append(
+            {
+                "period_offset": offset,
+                "cohorts": len(cohorts),
+                "customer_retention_pct": retained / customers * 100 if customers else None,
+                "revenue_retention_pct": kept / base * 100 if base > 0 else None,
+            }
+        )
+
+    unit = "çeyrek" if cohort_frequency == "quarter" else "yıl"
+    summary = {
+        "cohorts": len(rows),
+        "customers": sum(row["customers"] for row in rows),
+        "average_curve": curve,
+    }
+    notes = [
+        f"Dönem birimi: {unit}. Son dönem ({_period_label(current, cohort_frequency)}) kısmi olabilir.",
+        "İlk kohort, veri başlangıcından önce de müşteri olan firmaları içerebilir (sol sansür).",
+    ]
+    return envelope(
+        {"summary": summary, "cohorts": rows},
+        total_rows=len(rows),
+        notes=notes,
+        as_of=as_of.date().isoformat(),
+        cohort_frequency=cohort_frequency,
     )
 
 

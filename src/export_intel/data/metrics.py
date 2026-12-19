@@ -12,6 +12,9 @@ from export_intel.data.store import DataStore
 
 LOGISTICS_COST_COLUMNS = ("freight_cost_usd", "insurance_cost_usd", "customs_cost_usd", "other_cost_usd")
 
+#: Alacak yaşlandırma dilimleri (vadeyi aşan gün sayısına göre).
+AGING_BUCKETS = ["Vadesi gelmemiş", "1-30", "31-60", "61-90", "90+"]
+
 
 def safe_ratio(numerator: pd.Series | float, denominator: pd.Series | float) -> pd.Series | float:
     """Sıfıra bölmede NaN döndüren bölme."""
@@ -51,6 +54,47 @@ def summarize_sales(frame: pd.DataFrame, group_columns: list[str]) -> pd.DataFra
         gross = summary["revenue_usd"] + summary["discount_usd"]
         summary["discount_rate_pct"] = safe_ratio(summary["discount_usd"], gross) * 100
     return summary
+
+
+def open_receivables(receivables: pd.DataFrame, as_of: pd.Timestamp) -> pd.DataFrame:
+    """``as_of`` tarihinde açık (tamamen tahsil edilmemiş) faturalar.
+
+    ``as_of`` tarihinden sonra yapılan tahsilatlar yok sayılır; böylece geçmiş bir tarih için de doğru bakiye
+    bulunur. Dönen çerçeveye ``open_usd``, ``days_overdue`` ve ``aging_bucket`` sütunları eklenir.
+    """
+    receivables = receivables[receivables["invoice_date"] <= as_of].copy()
+    paid = receivables["paid_amount_usd"].fillna(0) if "paid_amount_usd" in receivables.columns else 0.0
+    if "paid_date" in receivables.columns and isinstance(paid, pd.Series):
+        paid = paid.where(receivables["paid_date"].notna() & (receivables["paid_date"] <= as_of), 0.0)
+    receivables["open_usd"] = (receivables["amount_usd"] - paid).clip(lower=0)
+    receivables = receivables[receivables["open_usd"] > 0.01].copy()
+    receivables["days_overdue"] = (as_of - receivables["due_date"]).dt.days
+    receivables["aging_bucket"] = pd.cut(
+        receivables["days_overdue"],
+        bins=[-np.inf, 0, 30, 60, 90, np.inf],
+        labels=AGING_BUCKETS,
+    ).astype(str)
+    return receivables
+
+
+def payment_delays(receivables: pd.DataFrame, as_of: pd.Timestamp, history_months: int = 12) -> pd.Series:
+    """Müşteri bazında tutar ağırlıklı ortalama ödeme gecikmesi (gün; erken ödeme negatif).
+
+    Yalnızca ``as_of`` tarihine kadar ve son ``history_months`` ay içinde tahsil edilen faturalar kullanılır.
+    Tahsilat geçmişi olmayan müşteriler sonuçta yer almaz.
+    """
+    if "paid_date" not in receivables.columns:
+        return pd.Series(dtype=float)
+    window_start = as_of - pd.DateOffset(months=history_months)
+    paid = receivables[
+        receivables["paid_date"].notna() & (receivables["paid_date"] <= as_of) & (receivables["paid_date"] > window_start)
+    ]
+    paid = paid.assign(_delay=(paid["paid_date"] - paid["due_date"]).dt.days).dropna(subset=["_delay", "amount_usd"])
+    if paid.empty:
+        return pd.Series(dtype=float)
+    weights = paid["amount_usd"].clip(lower=0)
+    weighted = (paid["_delay"] * weights).groupby(paid["customer_id"]).sum()
+    return (weighted / weights.groupby(paid["customer_id"]).sum().replace(0, np.nan)).dropna()
 
 
 def logistics_cost_by_invoice(store: DataStore) -> pd.Series:

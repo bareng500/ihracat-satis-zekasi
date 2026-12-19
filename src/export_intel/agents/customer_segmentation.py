@@ -23,6 +23,8 @@ class CustomerSegmentationAgent(BaseAgent):
 - Her segmentin profilini çıkar: ağırlıklı ülkeler, ürün kategorisi karması, satış kanalı ve müşteri tipi
   (`erp__get_sales_summary`, customer_ids filtresi ile).
 - Ciro yoğunlaşmasını (`analytics__compute_concentration`, dimension="customer") değerlendir.
+- `crm__get_cohort_retention` ile ilk sipariş dönemine göre kohortların elde tutma eğrisini çıkar: yeni
+  kazanılan müşteriler kaçıncı dönemde düşüyor, son kohortlar eskilere göre daha mı iyi tutunuyor?
 - Her segment için somut ve ölçülebilir bir strateji öner: Şampiyonlar → sadakat ve çapraz satış;
   Risk Altında / Kaybedilmemesi Gerekenler → proaktif ziyaret ve özel teklif; Yeni / Gelişen → onboarding;
   Kayıp / Uykuda → geri kazanım kampanyası veya kaynak ayırmama kararı.
