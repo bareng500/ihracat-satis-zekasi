@@ -128,6 +128,7 @@ def test_mixed_date_formats_are_not_lost(tmp_path) -> None:
     assert pd.isna(dates.iloc[3])
 
 
+@pytest.mark.filterwarnings("ignore:Parsing dates in:UserWarning")
 def test_to_datetimes_falls_back_to_inferred_format() -> None:
     values = pd.Series(["15.03.2026", "16.03.2026", None], dtype=object)
     assert to_datetimes(values).iloc[:2].tolist() == [pd.Timestamp("2026-03-15"), pd.Timestamp("2026-03-16")]

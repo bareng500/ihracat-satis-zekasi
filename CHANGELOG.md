@@ -23,6 +23,10 @@ kurallarını izler.
 
 ### Düzeltilenler
 
+- `mcp` bağımlılığı `>=1.10,<2` ile sınırlandı. MCP Python SDK 2.x'te `streamablehttp_client` kaldırıldığı için
+  paket temiz bir kurulumda içe aktarılamıyordu.
+- Aynı sütunda saatli ve saatsiz yazılmış tarihler (`2026-01-31` / `2026-01-31 18:00`) artık doğru okunuyor;
+  önceden ilk satırın biçimine uymayan değerler sessizce boş tarihe dönüşüp analizlerden düşüyordu.
 - `reports` MCP sunucusunda `..` gibi adlarla rapor dizininin dışına çıkılabilmesi engellendi.
 - Geçersiz `period` değerleri `"NaT"` metni yerine boş değer olarak okunuyor; dönem eşleşmelerinde yanlış
   eşleşme olmuyor.
