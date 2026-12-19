@@ -252,7 +252,7 @@ class _SampleBuilder:
         for currency, (start_rate, drift, volatility) in settings.items():
             path = start_rate * np.exp(np.cumsum(self.rng.normal(drift, volatility, len(days))))
             series = pd.Series(np.round(path, 6), index=days)
-            series = series[series.index.weekday < 5]
+            series = series[series.index.day_of_week < 5]
             self.fx[currency] = series
             rows += [
                 {"date": day.date().isoformat(), "currency": currency, "rate_to_usd": float(rate)}

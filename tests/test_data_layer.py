@@ -18,7 +18,7 @@ from export_intel.data.metrics import (
     sales_with_costs,
     summarize_sales,
 )
-from export_intel.data.store import to_period_strings
+from export_intel.data.store import to_datetimes, to_period_strings
 
 # ---------------------------------------------------------------------------
 # DataStore
@@ -110,6 +110,31 @@ def test_period_strings_accept_mixed_inputs() -> None:
     assert pd.isna(result.iloc[4])
 
 
+def test_mixed_date_formats_are_not_lost(tmp_path) -> None:
+    _write(
+        tmp_path / "sales.csv",
+        "invoice_id,invoice_date,customer_id,product_id,country,quantity,net_amount_usd\n"
+        "I1,2026-01-05,C1,P1,Almanya,1,10\n"
+        "I2,2026-01-31 18:00,C1,P1,Almanya,1,10\n"
+        "I3,2026-02-01T08:30:00,C1,P1,Almanya,1,10\n"
+        "I4,31/02/2026,C1,P1,Almanya,1,10\n",
+    )
+    dates = DataStore(tmp_path).table("sales")["invoice_date"]
+    assert dates.iloc[:3].tolist() == [
+        pd.Timestamp("2026-01-05"),
+        pd.Timestamp("2026-01-31 18:00"),
+        pd.Timestamp("2026-02-01 08:30"),
+    ]
+    assert pd.isna(dates.iloc[3])
+
+
+def test_to_datetimes_falls_back_to_inferred_format() -> None:
+    values = pd.Series(["15.03.2026", "16.03.2026", None], dtype=object)
+    assert to_datetimes(values).iloc[:2].tolist() == [pd.Timestamp("2026-03-15"), pd.Timestamp("2026-03-16")]
+    already = pd.Series(pd.to_datetime(["2026-01-01"]))
+    assert to_datetimes(already) is already
+
+
 def test_table_returns_copy_that_does_not_leak_new_columns(tmp_path) -> None:
     _write(tmp_path / "customers.csv", "customer_id,customer_name,country\nC1,A,Almanya\n")
     data_store = DataStore(tmp_path)
@@ -166,7 +191,7 @@ def test_as_list() -> None:
 
 
 def test_filter_dates_includes_end_day() -> None:
-    frame = pd.DataFrame({"d": pd.to_datetime(["2026-01-01", "2026-01-31 18:00", "2026-02-01"])})
+    frame = pd.DataFrame({"d": pd.to_datetime(["2026-01-01", "2026-01-31 18:00", "2026-02-01"], format="ISO8601")})
     assert len(filter_dates(frame, "d", "2026-01-01", "2026-01-31")) == 2
     assert len(filter_dates(frame, "d", "2026-02-01", None)) == 1
     assert len(filter_dates(frame, "olmayan", "2026-02-01", None)) == 3

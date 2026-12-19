@@ -23,6 +23,23 @@ class DataSchemaError(ValueError):
     """Tabloda zorunlu sütunlar eksik olduğunda fırlatılır."""
 
 
+def to_datetimes(values: pd.Series) -> pd.Series:
+    """Tarih sütununu ``datetime64`` türüne çevirir; okunamayan değerler NaT olur.
+
+    pandas biçimi ilk satırdan çıkardığı için ``2026-01-31`` ile ``2026-01-31 18:00`` gibi aynı sütunda karışık
+    yazılmış değerlerin bir kısmı sessizce boş kalabiliyordu. Önce tüm ISO 8601 yazımları (saatli/saatsiz) okunur,
+    kalan değerler pandas'ın biçim çıkarımıyla ikinci kez denenir.
+    """
+    if pd.api.types.is_datetime64_any_dtype(values):
+        return values
+    parsed = pd.to_datetime(values, errors="coerce", format="ISO8601")
+    retry = parsed.isna() & values.notna()
+    if retry.any():
+        fallback = pd.to_datetime(values.where(retry), errors="coerce")
+        parsed = parsed.fillna(fallback)
+    return parsed
+
+
 def to_period_strings(values: pd.Series) -> pd.Series:
     """Dönem değerlerini ``YYYY-AA`` metnine çevirir; okunamayan değerler boş (NaN) olur.
 
@@ -45,7 +62,7 @@ def normalize_table(frame: pd.DataFrame, spec: TableSpec, *, source: Path | None
     frame = frame.copy(deep=False)
     for column in spec.date_columns:
         if column in frame.columns:
-            frame[column] = pd.to_datetime(frame[column], errors="coerce")
+            frame[column] = to_datetimes(frame[column])
     for column in spec.period_columns:
         if column in frame.columns:
             frame[column] = to_period_strings(frame[column])
