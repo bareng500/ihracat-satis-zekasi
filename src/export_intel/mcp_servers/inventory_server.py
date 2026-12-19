@@ -3,7 +3,7 @@
 
 import numpy as np
 import pandas as pd
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 from export_intel.mcp_servers._common import (
     envelope,
@@ -14,7 +14,7 @@ from export_intel.mcp_servers._common import (
     store,
 )
 
-mcp = FastMCP(
+mcp = MCPServer(
     "inventory",
     instructions=(
         "Stok ve üretim verileri: depo bazında eldeki/rezerve/yoldaki stok, satış hızına göre stok gün "

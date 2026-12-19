@@ -5,7 +5,7 @@ from typing import Literal
 
 import numpy as np
 import pandas as pd
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 from export_intel.mcp_servers._common import (
     add_period,
@@ -19,7 +19,7 @@ from export_intel.mcp_servers._common import (
     store,
 )
 
-mcp = FastMCP(
+mcp = MCPServer(
     "market",
     instructions=(
         "Pazar ve rakip verileri: rakip fiyat gözlemleri, şirketin fiyat konumu (fiyat endeksi), ülke × "

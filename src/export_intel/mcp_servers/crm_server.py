@@ -2,7 +2,7 @@
 
 import numpy as np
 import pandas as pd
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 from export_intel.mcp_servers._common import (
     envelope,
@@ -14,7 +14,7 @@ from export_intel.mcp_servers._common import (
     store,
 )
 
-mcp = FastMCP(
+mcp = MCPServer(
     "crm",
     instructions=(
         "CRM verileri: müşteri ana kartları, RFM (yenilik-sıklık-parasal değer) skorları, açık satış "

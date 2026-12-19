@@ -4,33 +4,34 @@ build-backend = "hatchling.build"
 
 [project]
 name = "export-sales-intelligence"
-version = "0.2.0"
+version = "0.3.0"
 description = "İhracat firmaları için satış, tahmin ve kârlılık analizi yapan çoklu yapay zekâ ajanı platformu (Claude + MCP)."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 keywords = ["ai-agents", "multi-agent", "claude", "mcp", "export", "sales-analytics", "forecasting", "profitability"]
 classifiers = [
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Operating System :: OS Independent",
     "Intended Audience :: Financial and Insurance Industry",
     "Topic :: Office/Business :: Financial :: Spreadsheet",
 ]
 dependencies = [
     "anthropic>=1.14",
-    "mcp>=1.10,<2",  # 2.x istemci/sunucu API'si değişti (streamablehttp_client, FastMCP)
+    "mcp>=2.4,<3",  # MCP Python SDK 2.x (MCPServer, streamable_http_client)
+    "httpx2>=2.5",  # HTTP MCP sunucuları için istemci (SDK 2.x)
     "pandas>=2.1",
     "numpy>=1.26",
     "statsmodels>=0.14",
     "pyarrow>=14.0",
     "openpyxl>=3.1",
-    "pydantic>=2.6",
+    "pydantic>=2.12",
     "pyyaml>=6.0",
     "jsonschema>=4.21",
-    "anyio>=4.3",
+    "anyio>=4.9",
     "typer>=0.12",
     "rich>=13.7",
 ]
@@ -59,7 +60,7 @@ filterwarnings = [
 
 [tool.ruff]
 line-length = 110
-target-version = "py310"
+target-version = "py311"
 
 [tool.ruff.lint]
 # Hata yakalamaya odaklı, ruff sürümünden bağımsız kural seti (pyflakes + temel pycodestyle hataları).

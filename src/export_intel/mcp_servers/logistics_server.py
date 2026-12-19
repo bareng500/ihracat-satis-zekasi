@@ -2,7 +2,7 @@
 
 import numpy as np
 import pandas as pd
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 from export_intel.data.metrics import LOGISTICS_COST_COLUMNS
 from export_intel.mcp_servers._common import (
@@ -17,7 +17,7 @@ from export_intel.mcp_servers._common import (
     store,
 )
 
-mcp = FastMCP(
+mcp = MCPServer(
     "logistics",
     instructions=(
         "Sevkiyat ve lojistik verileri: navlun, sigorta, gümrük ve diğer lojistik maliyetleri; kg ve "

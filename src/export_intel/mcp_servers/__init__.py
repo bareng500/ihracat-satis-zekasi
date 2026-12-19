@@ -1,6 +1,6 @@
 """Ajanların kullandığı özel MCP (Model Context Protocol) sunucuları.
 
-Her modül bağımsız bir FastMCP sunucusudur ve şu şekilde başlatılır::
+Her modül bağımsız bir MCPServer (MCP Python SDK 2.x) sunucusudur ve şu şekilde başlatılır::
 
     python -m export_intel.mcp_servers.<modül> --data-dir ./data [--reports-dir ./reports]
 

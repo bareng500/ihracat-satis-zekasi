@@ -3,7 +3,7 @@
 from typing import Literal
 
 import pandas as pd
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 from export_intel.mcp_servers._common import (
     PERIOD_FREQUENCIES,
@@ -21,7 +21,7 @@ from export_intel.mcp_servers._common import (
     summarize_sales,
 )
 
-mcp = FastMCP(
+mcp = MCPServer(
     "erp",
     instructions=(
         "Şirketin ERP sistemindeki ihracat satış faturası satırlarına, ürün kataloğuna ve satış "

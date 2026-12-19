@@ -97,7 +97,7 @@ def _setup_logging(level: str, verbose: bool) -> None:
         handlers=[RichHandler(console=console, rich_tracebacks=True, show_path=False)],
         force=True,
     )
-    for noisy in ("httpx", "httpcore", "anthropic", "mcp"):
+    for noisy in ("httpx", "httpx2", "httpcore", "anthropic", "mcp"):
         logging.getLogger(noisy).setLevel(logging.INFO if verbose else logging.WARNING)
 
 

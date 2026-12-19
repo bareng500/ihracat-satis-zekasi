@@ -13,7 +13,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 from export_intel.data.filters import apply_sales_filters, as_list, filter_dates, filter_values
 from export_intel.data.metrics import margin_table, pct_change, safe_ratio, sales_with_costs, summarize_sales
@@ -83,7 +83,7 @@ def reports_dir() -> Path:
     return _REPORTS_DIR
 
 
-def run_server(mcp: FastMCP, argv: list[str] | None = None) -> None:
+def run_server(mcp: MCPServer, argv: list[str] | None = None) -> None:
     """Komut satırı argümanlarını okuyup MCP sunucusunu başlatır."""
     global _REPORTS_DIR
 
@@ -107,10 +107,11 @@ def run_server(mcp: FastMCP, argv: list[str] | None = None) -> None:
     configure_store(Path(args.data_dir).expanduser().resolve())
     _REPORTS_DIR = Path(args.reports_dir).expanduser().resolve()
 
-    if args.transport != "stdio":
-        mcp.settings.host = args.host
-        mcp.settings.port = args.port
-    mcp.run(transport=args.transport)
+    # MCP SDK 2.x'te taşıma ayarları (host/port) sunucu nesnesinde değil, run() çağrısında verilir.
+    if args.transport == "stdio":
+        mcp.run(transport="stdio")
+    else:
+        mcp.run(transport=args.transport, host=args.host, port=args.port)
 
 
 # ---------------------------------------------------------------------------

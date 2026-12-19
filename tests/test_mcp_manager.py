@@ -38,7 +38,7 @@ def manager_with_session(result: Any, *, max_result_chars: int = 60000) -> tuple
 
 def tool_result(*texts: str, structured: Any = None, is_error: bool = False) -> SimpleNamespace:
     content = [SimpleNamespace(type="text", text=text) for text in texts]
-    return SimpleNamespace(content=content, structuredContent=structured, isError=is_error)
+    return SimpleNamespace(content=content, structured_content=structured, is_error=is_error)
 
 
 def call(manager: MCPConnectionManager, name: str = "erp__get_sales_summary", arguments: dict | None = None):

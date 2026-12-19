@@ -18,15 +18,21 @@ from pathlib import Path
 from typing import Any
 
 import anyio
+import httpx2
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
-from mcp.client.streamable_http import streamablehttp_client
+from mcp.client.streamable_http import streamable_http_client
 
 from export_intel.config import MCPServerConfig
 
 logger = logging.getLogger(__name__)
 
 TOOL_NAME_SEPARATOR = "__"
+
+#: HTTP sunucuları için zaman aşımları (saniye). Uzun süre açık kalan SSE akışı için okuma süresi daha uzundur;
+#: MCP SDK 1.x'teki ``streamablehttp_client`` varsayılanlarıyla aynıdır.
+HTTP_TIMEOUT_SECONDS = 30.0
+HTTP_READ_TIMEOUT_SECONDS = 300.0
 
 
 @dataclass(frozen=True)
@@ -171,8 +177,15 @@ class MCPConnectionManager:
             else:
                 if not config.url:
                     raise MCPConnectionError("http sunucusu için 'url' zorunludur")
-                read, write, _ = await stack.enter_async_context(
-                    streamablehttp_client(config.url, headers=dict(config.headers) or None)
+                # Başlıklar ve zaman aşımları SDK 2.x'te HTTP istemcisinde tanımlanır.
+                http_client = await stack.enter_async_context(
+                    httpx2.AsyncClient(
+                        headers=dict(config.headers) or None,
+                        timeout=httpx2.Timeout(HTTP_TIMEOUT_SECONDS, read=HTTP_READ_TIMEOUT_SECONDS),
+                    )
+                )
+                read, write = await stack.enter_async_context(
+                    streamable_http_client(config.url, http_client=http_client)
                 )
 
             session = await stack.enter_async_context(ClientSession(read, write))
@@ -192,7 +205,7 @@ class MCPConnectionManager:
                 tool=tool.name,
                 qualified_name=qualified,
                 description=(tool.description or "").strip(),
-                input_schema=tool.inputSchema or {"type": "object", "properties": {}},
+                input_schema=tool.input_schema or {"type": "object", "properties": {}},
             )
 
     async def close(self) -> None:
@@ -216,7 +229,7 @@ class MCPConnectionManager:
             if getattr(item, "type", None) == "text":
                 parts.append(item.text)
         text = "\n".join(parts).strip()
-        structured = getattr(result, "structuredContent", None)
+        structured = getattr(result, "structured_content", None)
         if not text and structured is not None:
             text = json.dumps(structured, ensure_ascii=False, default=str)
         text = text or "(araç boş sonuç döndürdü)"
@@ -228,4 +241,4 @@ class MCPConnectionManager:
                 + f"\n\n[NOT: Sonuç {original_length} karakter olduğu için ilk {self._max_result_chars} karakteri "
                 "gösterildi. Daha dar filtreler, gruplama veya daha küçük bir 'limit' değeriyle tekrar sorgulayın.]"
             )
-        return ToolCallOutcome(text=text, is_error=bool(getattr(result, "isError", False)))
+        return ToolCallOutcome(text=text, is_error=bool(getattr(result, "is_error", False)))

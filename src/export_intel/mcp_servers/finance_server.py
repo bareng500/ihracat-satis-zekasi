@@ -4,7 +4,7 @@ from typing import Literal
 
 import numpy as np
 import pandas as pd
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 from export_intel.mcp_servers._common import (
     apply_sales_filters,
@@ -20,7 +20,7 @@ from export_intel.mcp_servers._common import (
     store,
 )
 
-mcp = FastMCP(
+mcp = MCPServer(
     "finance",
     instructions=(
         "Finans ve maliyet muhasebesi verileri: ürün ve müşteri bazında brüt kâr ve katkı payı "

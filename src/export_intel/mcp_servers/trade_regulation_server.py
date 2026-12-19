@@ -5,7 +5,7 @@ import re
 
 import numpy as np
 import pandas as pd
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 from export_intel.mcp_servers._common import (
     apply_sales_filters,
@@ -18,7 +18,7 @@ from export_intel.mcp_servers._common import (
     store,
 )
 
-mcp = FastMCP(
+mcp = MCPServer(
     "trade",
     instructions=(
         "Dış ticaret mevzuatı verileri: ürünlerin GTİP (HS) kodları, hedef ülke gümrük vergileri "

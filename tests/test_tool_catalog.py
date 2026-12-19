@@ -53,7 +53,7 @@ def test_server_tools_are_well_formed(catalog, server: str) -> None:
     for name, tool in tools.items():
         assert ANTHROPIC_TOOL_NAME.match(f"{server}__{name}"), name
         assert (tool.description or "").strip(), f"{server}.{name} açıklaması boş"
-        schema = tool.inputSchema
+        schema = tool.input_schema
         assert schema.get("type") == "object"
         jsonschema.Draft202012Validator.check_schema(schema)
 

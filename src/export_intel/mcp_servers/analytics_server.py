@@ -6,7 +6,7 @@ from typing import Literal
 
 import numpy as np
 import pandas as pd
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
 
 from export_intel.mcp_servers._common import (
@@ -20,7 +20,7 @@ from export_intel.mcp_servers._common import (
     store,
 )
 
-mcp = FastMCP(
+mcp = MCPServer(
     "analytics",
     instructions=(
         "İstatistiksel analiz araçları: Holt-Winters tabanlı satış tahmini (%80 güven aralığı ve geri test "

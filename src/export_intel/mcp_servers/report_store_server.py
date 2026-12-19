@@ -8,11 +8,11 @@ import json
 import re
 from pathlib import Path
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 from export_intel.mcp_servers._common import envelope, reports_dir, run_server
 
-mcp = FastMCP(
+mcp = MCPServer(
     "reports",
     instructions=(
         "Önceki analiz çalıştırmalarının arşivi. Dönemler arası karşılaştırma, önceki önerilerin takibi "
