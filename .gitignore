@@ -16,6 +16,7 @@ env/
 # Ortam ve gizli bilgiler
 .env
 .env.*
+*.token
 
 # Şirket verileri (depoya eklenmez)
 data/*

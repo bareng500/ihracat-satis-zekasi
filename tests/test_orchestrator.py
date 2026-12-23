@@ -27,11 +27,14 @@ class FakeManager(FakeMCP):
     instances: list[FakeManager] = []
     unreachable: set[str] = set()
 
-    def __init__(self, servers: dict, *, data_dir=None, reports_dir=None, max_result_chars: int = 60000) -> None:
+    def __init__(
+        self, servers: dict, *, data_dir=None, reports_dir=None, max_result_chars: int = 60000, privacy_args=()
+    ) -> None:
         super().__init__(bindings=[], connected=[])
         self.configs = servers
         self.data_dir = data_dir
         self.reports_dir = reports_dir
+        self.privacy_args = list(privacy_args)
         self.requested: list[str] = []
         FakeManager.instances.append(self)
 
@@ -152,6 +155,8 @@ def test_workflow_runs_agents_in_dependency_order_and_writes_reports(config) -> 
     assert manager.requested == orchestrator.required_servers([*agents, "executive_summary"])
     assert "reports" in manager.requested
     assert manager.data_dir == config.settings.data_dir
+    # Gizlilik modu varsayılan olarak iletişim bilgilerini maskeler; bayrak sunuculara iletilir.
+    assert manager.privacy_args == ["--redact-contact-details"]
     assert outcome.connected_servers == manager.requested
     assert outcome.failed_servers == {}
 

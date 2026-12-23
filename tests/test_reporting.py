@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 from pathlib import Path
 
 import pytest
@@ -158,3 +160,24 @@ def test_read_run_summary_and_validation(tmp_path: Path) -> None:
 def test_status_counts_handles_missing_data() -> None:
     assert status_counts({}) == {}
     assert status_counts({"agents": {"a": None, "b": {"status": "completed"}}}) == {"unknown": 1, "completed": 1}
+
+
+def test_writer_uses_private_permissions_and_leaves_no_temporary_files(tmp_path: Path) -> None:
+    outcome = make_outcome("20260101-000000-aaaaaa", [make_result("sales_performance")])
+    run_dir = ReportWriter(tmp_path / "reports").write(outcome)
+    ReportWriter(tmp_path / "reports").write(outcome)  # aynı çalıştırma yeniden yazılabilir
+
+    files = [path for path in run_dir.rglob("*") if path.is_file()]
+    assert sorted(path.name for path in files) == [
+        "run.json", "sales_performance.json", "sales_performance.md", "summary.md",
+    ]
+    if os.name != "nt":
+        assert {stat.S_IMODE(path.stat().st_mode) for path in files} == {0o600}
+        assert {stat.S_IMODE(path.stat().st_mode) for path in (run_dir, run_dir / "agents")} == {0o700}
+
+
+@pytest.mark.parametrize("run_id", ["../disari", "..", "a/b", ""])
+def test_writer_rejects_unsafe_names(tmp_path: Path, run_id: str) -> None:
+    with pytest.raises(ValueError, match="Geçersiz"):
+        ReportWriter(tmp_path / "reports").write(make_outcome(run_id, [make_result("sales_performance")]))
+    assert list(tmp_path.iterdir()) == []

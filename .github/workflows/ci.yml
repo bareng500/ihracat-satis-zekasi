@@ -19,11 +19,27 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - run: pip install "ruff>=0.6"
       - run: ruff check src tests
+
+  audit:
+    name: Bağımlılık güvenlik taraması
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install pip-audit
+      - run: pip-audit -r requirements.txt
 
   test:
     name: Test (${{ matrix.os }}, Python ${{ matrix.python-version }})
@@ -42,6 +58,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
@@ -60,5 +78,7 @@ jobs:
           export-intel validate-data --data-dir demo-data --strict
           export-intel kpi --data-dir demo-data --months 6
           export-intel kpi --data-dir demo-data --json > /dev/null
+          export-intel pseudonyms --data-dir demo-data --json > /dev/null
+          export-intel security-check
           export-intel agents
           export-intel workflows

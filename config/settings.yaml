@@ -46,6 +46,21 @@ orchestrator:
   default_lookback_months: 12   # Tarih verilmezse son N tam ay analiz edilir
 
 # ---------------------------------------------------------------------
+#  Gizlilik — Claude'a gönderilen araç sonuçlarındaki kişisel veriler
+#  Ham veri dosyaları değişmez; maskeleme MCP sunucularında, veri modele
+#  gönderilmeden önce yapılır. Takma adların gerçek karşılıkları için:
+#  export-intel pseudonyms
+# ---------------------------------------------------------------------
+privacy:
+  # CRM notlarındaki e-posta, telefon ve IBAN'ları maskeler; iletişim
+  # sütunlarını (email, phone, contact_name, tax_id…) hiç göndermez.
+  redact_contact_details: true
+  # Satış temsilcisi adları → Temsilci-1a2b3c4d
+  pseudonymize_sales_reps: false
+  # Müşteri unvanları → Müşteri <müşteri kimliği>
+  pseudonymize_customers: false
+
+# ---------------------------------------------------------------------
 #  Ajan varsayılanları ve ajan bazlı geçersiz kılmalar
 # ---------------------------------------------------------------------
 agent_defaults:

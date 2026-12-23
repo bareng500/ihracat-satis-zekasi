@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,6 +24,7 @@ from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
 
 from export_intel.config import MCPServerConfig
+from export_intel.security import SecretFileError, check_http_url, read_secret_file
 
 logger = logging.getLogger(__name__)
 
@@ -88,11 +89,13 @@ class MCPConnectionManager:
         data_dir: Path | None = None,
         reports_dir: Path | None = None,
         max_result_chars: int = 60000,
+        privacy_args: Sequence[str] = (),
     ) -> None:
         self._configs = servers
         self._data_dir = data_dir
         self._reports_dir = reports_dir
         self._max_result_chars = max_result_chars
+        self._privacy_args = list(privacy_args)
         self._stack = AsyncExitStack()
         self._sessions: dict[str, ClientSession] = {}
         self._bindings: dict[str, MCPToolBinding] = {}
@@ -159,7 +162,31 @@ class MCPConnectionManager:
                 args += ["--data-dir", str(self._data_dir)]
             if self._reports_dir is not None and "--reports-dir" not in args:
                 args += ["--reports-dir", str(self._reports_dir)]
+            # Gizlilik modu: sunucu, tabloları Claude'a göndermeden önce maskeler.
+            args += [flag for flag in self._privacy_args if flag not in args]
         return args
+
+    @staticmethod
+    def http_headers(config: MCPServerConfig) -> dict[str, str]:
+        """HTTP sunucusuna gönderilecek başlıklar; ``bearer_token_file`` varsa ``Authorization`` başlığı eklenir.
+
+        Adres güvenli değilse (uzak sunucuya şifresiz HTTP) token okunmadan ``MCPConnectionError`` fırlatılır.
+        """
+        if not config.url:
+            raise MCPConnectionError("http sunucusu için 'url' zorunludur")
+        try:
+            check_http_url(config.url, allow_insecure_http=config.allow_insecure_http)
+        except ValueError as exc:
+            raise MCPConnectionError(str(exc)) from exc
+        headers = dict(config.headers)
+        if config.bearer_token_file:
+            try:
+                token = read_secret_file(config.bearer_token_file)
+            except SecretFileError as exc:
+                raise MCPConnectionError(str(exc)) from exc
+            headers = {name: value for name, value in headers.items() if name.lower() != "authorization"}
+            headers["Authorization"] = f"Bearer {token}"
+        return headers
 
     async def _connect_one(self, config: MCPServerConfig) -> None:
         stack = AsyncExitStack()
@@ -175,12 +202,13 @@ class MCPConnectionManager:
                 )
                 read, write = await stack.enter_async_context(stdio_client(params))
             else:
-                if not config.url:
-                    raise MCPConnectionError("http sunucusu için 'url' zorunludur")
-                # Başlıklar ve zaman aşımları SDK 2.x'te HTTP istemcisinde tanımlanır.
+                headers = self.http_headers(config)
+                # Başlıklar ve zaman aşımları SDK 2.x'te HTTP istemcisinde tanımlanır. Yönlendirmeler izlenmez
+                # (httpx varsayılanı); SDK yalnızca aynı kaynağa yönlendirmelere izin verir, token başka bir
+                # sunucuya gönderilmez.
                 http_client = await stack.enter_async_context(
                     httpx2.AsyncClient(
-                        headers=dict(config.headers) or None,
+                        headers=headers or None,
                         timeout=httpx2.Timeout(HTTP_TIMEOUT_SECONDS, read=HTTP_READ_TIMEOUT_SECONDS),
                     )
                 )

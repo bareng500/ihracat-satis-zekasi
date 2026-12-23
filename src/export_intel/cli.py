@@ -10,6 +10,7 @@
     export-intel workflow monthly_review --country Almanya --country Fransa
     export-intel ask "Gelecek çeyrekte hangi ürünlerde marj baskısı bekleniyor?"
     export-intel reports
+    export-intel security-check
 """
 
 import asyncio
@@ -32,6 +33,7 @@ from rich.table import Table
 from export_intel import __version__
 from export_intel.config import AppConfig, load_config
 from export_intel.schemas import AgentResult, AnalysisParams, RunOutcome
+from export_intel.security import redact_url
 
 app = typer.Typer(
     name="export-intel",
@@ -123,7 +125,7 @@ def _load(config_dir: Path, data_dir: Optional[Path], reports_dir: Optional[Path
     try:
         config = load_config(config_dir, data_dir=_cli_path(data_dir), reports_dir=_cli_path(reports_dir))
     except (FileNotFoundError, ValueError) as exc:
-        console.print(f"[red]Yapılandırma hatası:[/red] {exc}")
+        console.print(f"[red]Yapılandırma hatası:[/red] {escape(str(exc))}")
         raise typer.Exit(2) from exc
     _setup_logging(config.settings.log_level, verbose)
     return config
@@ -215,7 +217,7 @@ def _duration(result: AgentResult) -> str:
 def _print_outcome(outcome: RunOutcome) -> None:
     from export_intel.reporting.markdown import level, render_report_body, status
 
-    table = Table(title=f"{outcome.title}  [dim]({outcome.run_id})[/dim]", show_lines=False)
+    table = Table(title=f"{escape(outcome.title)}  [dim]({escape(outcome.run_id)})[/dim]", show_lines=False)
     table.add_column("Ajan")
     table.add_column("Durum")
     table.add_column("Tur", justify="right")
@@ -225,7 +227,7 @@ def _print_outcome(outcome: RunOutcome) -> None:
     for result in outcome.all_results():
         style = STATUS_STYLES.get(result.status, "")
         table.add_row(
-            result.display_name,
+            escape(result.display_name),
             f"[{style}]{status(result.status)}[/{style}]" if style else status(result.status),
             str(result.iterations),
             str(len(result.tool_calls)),
@@ -242,12 +244,12 @@ def _print_outcome(outcome: RunOutcome) -> None:
 
     final = outcome.final_result()
     if final is not None and final.report is not None:
-        console.rule(final.report.title)
+        console.rule(escape(final.report.title))
         console.print(Markdown(render_report_body(final.report)))
     else:
         for result in outcome.results.values():
             if result.report is not None:
-                console.rule(result.display_name)
+                console.rule(escape(result.display_name))
                 console.print(Markdown(result.report.executive_summary))
 
     usage = outcome.total_usage()
@@ -256,7 +258,7 @@ def _print_outcome(outcome: RunOutcome) -> None:
         f"İstek: {usage.requests} · Girdi token: {usage.input_tokens:,} "
         f"(önbellek: {usage.cache_read_input_tokens:,}) · Çıktı token: {usage.output_tokens:,}"
     )
-    console.print(f"Raporlar: [bold]{outcome.output_dir}[/bold]")
+    console.print(f"Raporlar: [bold]{escape(str(outcome.output_dir))}[/bold]")
 
     results = outcome.all_results()
     if results and all(result.report is None for result in results):
@@ -339,8 +341,17 @@ def list_mcp_servers(config_dir: ConfigDirOption = Path("config")) -> None:
     table.add_column("Etkin")
     table.add_column("Açıklama")
     for server in config.mcp_servers.values():
-        target = server.url if server.transport == "http" else " ".join([server.command or "", *server.args])
-        table.add_row(server.name, server.transport, target, "evet" if server.enabled else "hayır", server.description)
+        if server.transport == "http":
+            target = redact_url(server.url or "")  # sorgu parametrelerindeki olası gizli bilgiler gösterilmez
+        else:
+            target = " ".join([server.command or "", *server.args])
+        table.add_row(
+            escape(server.name),
+            server.transport,
+            escape(target),
+            "evet" if server.enabled else "hayır",
+            escape(server.description),
+        )
     console.print(table)
 
 
@@ -364,6 +375,7 @@ def list_mcp_tools(
             data_dir=settings.data_dir,
             reports_dir=settings.reports_dir,
             max_result_chars=settings.agent_defaults.max_tool_result_chars,
+            privacy_args=settings.privacy.server_args(),
         ) as mcp:
             await mcp.connect(server or None)
             return mcp.bindings(), mcp.failed_servers
@@ -377,10 +389,10 @@ def list_mcp_tools(
     table.add_column("Açıklama")
     for binding in bindings:
         summary = (binding.description or "").strip().splitlines()
-        table.add_row(binding.server, binding.qualified_name, summary[0] if summary else "")
+        table.add_row(escape(binding.server), escape(binding.qualified_name), escape(summary[0]) if summary else "")
     console.print(table)
     for name, reason in sorted(failed.items()):
-        console.print(f"[yellow]Uyarı:[/yellow] '{name}' sunucusuna bağlanılamadı: {reason}")
+        console.print(f"[yellow]Uyarı:[/yellow] '{escape(name)}' sunucusuna bağlanılamadı: {escape(reason)}")
 
 
 # ---------------------------------------------------------------------------
@@ -688,6 +700,99 @@ def kpi_command(
         typer.echo(json.dumps(snapshot.to_dict(), ensure_ascii=False, indent=2))
     else:
         _print_kpis(snapshot)
+
+
+# ---------------------------------------------------------------------------
+# Güvenlik ve gizlilik
+# ---------------------------------------------------------------------------
+
+
+@app.command("security-check")
+def security_check(
+    config_dir: ConfigDirOption = Path("config"),
+    data_dir: DataDirOption = None,
+    reports_dir: ReportsDirOption = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Sonucu JSON olarak yazdırır.")] = False,
+    strict: Annotated[bool, typer.Option("--strict", help="Uyarı varsa da hata koduyla (1) çıkar.")] = False,
+) -> None:
+    """Yapılandırmayı güvenlik açısından denetler: açık metin token'lar, şifresiz bağlantılar, dosya izinleri, gizlilik.
+
+    Ağ bağlantısı kurmaz; bulunan gizli değerleri hiçbir zaman yazdırmaz.
+    """
+    from export_intel.security import audit_config
+
+    report = audit_config(_load(config_dir, data_dir, reports_dir))
+    if as_json:
+        typer.echo(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        for finding in report.findings:
+            label, style = SEVERITY_LABELS[finding.severity]
+            scope = f"[bold]{escape(finding.target)}[/bold]: " if finding.target else ""
+            console.print(
+                f"[{style}]{label}[/{style}] {scope}{escape(finding.message)} [dim]({escape(finding.code)})[/dim]"
+            )
+        verdict = "[green]Kritik sorun yok.[/green]" if report.ok else "[red]Hataları giderin.[/red]"
+        console.print(f"Sonuç: {len(report.errors)} hata, {len(report.warnings)} uyarı. {verdict}")
+    if not report.ok or (strict and report.warnings):
+        raise typer.Exit(1)
+
+
+@app.command("create-token")
+def create_token(
+    path: Annotated[Path, typer.Argument(help="Oluşturulacak token dosyası (var olan dosyanın üzerine yazılmaz).")],
+) -> None:
+    """HTTP MCP sunucuları için rastgele bir token üretip yalnızca sizin okuyabileceğiniz bir dosyaya yazar."""
+    from export_intel.security import create_token_file
+
+    try:
+        file = create_token_file(path)
+    except FileExistsError as exc:
+        console.print(f"[red]Dosya zaten var, üzerine yazılmadı:[/red] {escape(str(path))}")
+        raise typer.Exit(1) from exc
+    except OSError as exc:
+        console.print(f"[red]Token dosyası oluşturulamadı:[/red] {escape(str(exc))}")
+        raise typer.Exit(1) from exc
+    console.print(
+        f"Token dosyası oluşturuldu: [bold]{escape(str(file))}[/bold]\n"
+        "Sunucuda --auth-token-file, mcp_servers.yaml içinde bearer_token_file ile kullanın."
+    )
+
+
+@app.command("pseudonyms")
+def pseudonyms_command(
+    config_dir: ConfigDirOption = Path("config"),
+    data_dir: DataDirOption = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Sonucu JSON olarak yazdırır.")] = False,
+) -> None:
+    """Raporlardaki takma adların gerçek karşılıklarını yalnızca bu bilgisayarda gösterir (gizlilik modu)."""
+    from export_intel.data.store import DataStore
+    from export_intel.privacy import pseudonym_rows
+
+    directory = _cli_path(data_dir) if data_dir is not None else _load(config_dir, None, None).settings.data_dir
+    data_store = DataStore(directory)
+    try:
+        rows = pseudonym_rows(
+            data_store.table("sales") if data_store.has("sales") else None,
+            data_store.table("customers") if data_store.has("customers") else None,
+        )
+    except ValueError as exc:
+        console.print(f"[red]Veriler okunamadı:[/red] {escape(str(exc))}")
+        raise typer.Exit(1) from exc
+
+    if as_json:
+        typer.echo(json.dumps(rows, ensure_ascii=False, indent=2))
+        return
+    if not rows:
+        console.print(f"[yellow]Satış temsilcisi veya müşteri verisi bulunamadı:[/yellow] {escape(str(directory))}")
+        return
+    table = Table(title=f"Takma adlar ({len(rows)})")
+    table.add_column("Tür", style="dim")
+    table.add_column("Takma ad", style="bold cyan")
+    table.add_column("Gerçek ad")
+    kinds = {"sales_rep": "Satış temsilcisi", "customer": "Müşteri"}
+    for row in rows:
+        table.add_row(kinds[row["kind"]], escape(row["pseudonym"]), escape(row["original"]))
+    console.print(table)
 
 
 # ---------------------------------------------------------------------------

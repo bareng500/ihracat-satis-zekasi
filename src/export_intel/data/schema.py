@@ -23,6 +23,20 @@ class TableSpec:
     #: Bir satırı tekil olarak tanımlaması beklenen sütunlar (veri doğrulamasında tekrar kontrolü için).
     primary_key: tuple[str, ...] = ()
 
+    @property
+    def schema_columns(self) -> frozenset[str]:
+        """Şemada tanımlı tüm sütunlar (gizlilik modunda tablodan hiçbir zaman çıkarılmaz)."""
+        return frozenset(
+            (
+                *self.required_columns,
+                *self.date_columns,
+                *self.period_columns,
+                *self.id_columns,
+                *self.numeric_columns,
+                *self.primary_key,
+            )
+        )
+
 
 @dataclass(frozen=True)
 class Reference:

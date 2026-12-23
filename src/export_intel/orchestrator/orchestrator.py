@@ -205,6 +205,7 @@ class Orchestrator:
             data_dir=self.settings.data_dir,
             reports_dir=self.settings.reports_dir,
             max_result_chars=self.settings.agent_defaults.max_tool_result_chars,
+            privacy_args=self.settings.privacy.server_args(),
         ) as mcp:
             await mcp.connect(servers)
             outcome.connected_servers = mcp.connected_servers

@@ -31,6 +31,7 @@ def test_project_config_loads() -> None:
     assert settings.orchestrator_model == "claude-opus-5-5"
     assert settings.agent_override("executive_summary").max_tool_iterations == 10
     assert settings.agent_override("sales_forecast").effort == "high"
+    assert settings.privacy.redact_contact_details is True
     assert len(config.mcp_servers) == 10
     assert all(server.command == sys.executable for server in config.mcp_servers.values())
     assert config.workflows["monthly_review"].synthesizer == "executive_summary"
@@ -117,3 +118,14 @@ def test_settings_helpers() -> None:
     assert settings.agent_override("tanımsız") == AgentOverride()
     settings.orchestrator.model = "claude-fable-5-2"
     assert settings.orchestrator_model == "claude-fable-5-2"
+
+
+def test_bearer_token_file_is_resolved_against_the_project_root(tmp_path: Path) -> None:
+    config_dir = _write_config(
+        tmp_path / "config",
+        servers="servers:\n  uzak:\n    transport: http\n    url: https://mcp.example.com/mcp\n"
+        "    bearer_token_file: gizli/erp.token\n",
+    )
+    server = load_config(config_dir).mcp_servers["uzak"]
+    assert server.bearer_token_file == str((tmp_path / "gizli" / "erp.token").resolve())
+    assert server.allow_insecure_http is False

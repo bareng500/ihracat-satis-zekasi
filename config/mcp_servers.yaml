@@ -72,13 +72,25 @@ servers:
   # -------------------------------------------------------------------
   #  Uzak (HTTP / streamable-http) bir MCP sunucusu örneği.
   #  Sunucuyu ayrı bir makinede şu şekilde yayınlayabilirsiniz:
+  #    export-intel create-token /etc/export-intel/erp.token
   #    python -m export_intel.mcp_servers.erp_server \
   #        --transport streamable-http --host 0.0.0.0 --port 8101 \
-  #        --data-dir /srv/export-data
+  #        --auth-token-file /etc/export-intel/erp.token \
+  #        --tls-cert sunucu.crt --tls-key sunucu.key \
+  #        --redact-contact-details --data-dir /srv/export-data
+  #
+  #  - Ağa açık adresler token olmadan yayınlanmaz.
+  #  - Token'ı bu dosyaya yazmayın; aynı token dosyasını bu makineye
+  #    kopyalayıp bearer_token_file ile gösterin (chmod 600).
+  #  - Uzak sunuculara http:// ile bağlanılmaz (allow_insecure_http: true
+  #    ile bilinçli olarak izin verilebilir).
+  #  - Gizlilik ayarları uzak sunucuya iletilmez; yukarıdaki gibi sunucu
+  #    komutunda verilir.
   # -------------------------------------------------------------------
   # erp_remote:
   #   description: "Merkezi ERP MCP sunucusu"
   #   transport: http
-  #   url: "http://mcp.sirket.local:8101/mcp"
+  #   url: "https://mcp.sirket.local:8101/mcp"
+  #   bearer_token_file: "~/.config/export-intel/erp.token"
   #   pass_data_paths: false
   #   enabled: false

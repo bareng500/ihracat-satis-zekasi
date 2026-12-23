@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 
 from export_intel.data.schema import TABLES, TableSpec
+from export_intel.privacy import PrivacyPolicy
 
 logger = logging.getLogger(__name__)
 
@@ -77,10 +78,16 @@ def normalize_table(frame: pd.DataFrame, spec: TableSpec, *, source: Path | None
 
 
 class DataStore:
-    """Veri dizinindeki tabloları tembel yükleyen ve bellekte tutan depo."""
+    """Veri dizinindeki tabloları tembel yükleyen ve bellekte tutan depo.
 
-    def __init__(self, data_dir: Path) -> None:
+    ``privacy`` verilirse tablolar yüklenirken gizlilik kuralları (kişisel verilerin maskelenmesi ve takma adlar)
+    uygulanır; MCP sunucuları bu sayede Claude'a yalnızca maskelenmiş veriyi gönderir. ``read_raw`` ve veri
+    doğrulaması ham veriyle çalışır.
+    """
+
+    def __init__(self, data_dir: Path, privacy: PrivacyPolicy | None = None) -> None:
         self.data_dir = Path(data_dir)
+        self.privacy = privacy or PrivacyPolicy()
         self._cache: dict[str, pd.DataFrame] = {}
         self._enriched_sales: pd.DataFrame | None = None
         # MCP SDK 2.x senkron araçları iş parçacıklarında eşzamanlı çalıştırır; ilk yükleme tek seferde yapılır.
@@ -163,8 +170,10 @@ class DataStore:
 
     def _load(self, name: str) -> pd.DataFrame:
         spec = self._spec(name)
-        frame = self.read_raw(name)
-        return normalize_table(frame, spec, source=self.path_for(name))
+        frame = normalize_table(self.read_raw(name), spec, source=self.path_for(name))
+        if self.privacy.active:
+            frame = self.privacy.apply(frame, protected=spec.schema_columns)
+        return frame
 
     def _build_enriched_sales(self) -> pd.DataFrame:
         sales = self.table("sales")
@@ -216,10 +225,10 @@ class DataStore:
 _STORE: DataStore | None = None
 
 
-def configure_store(data_dir: str | Path) -> DataStore:
+def configure_store(data_dir: str | Path, privacy: PrivacyPolicy | None = None) -> DataStore:
     """Süreç genelinde kullanılacak veri deposunu ayarlar (MCP sunucuları başlarken çağırır)."""
     global _STORE
-    _STORE = DataStore(Path(data_dir))
+    _STORE = DataStore(Path(data_dir), privacy=privacy)
     return _STORE
 
 

@@ -16,9 +16,12 @@ import pandas as pd
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 
+from export_intel.config import PRIVACY_FLAGS
 from export_intel.data.filters import apply_sales_filters, as_list, filter_dates, filter_values
 from export_intel.data.metrics import margin_table, pct_change, safe_ratio, sales_with_costs, summarize_sales
 from export_intel.data.store import DataStore, configure_store, get_store
+from export_intel.privacy import PrivacyPolicy
+from export_intel.security import MIN_TOKEN_LENGTH
 
 __all__ = [
     "ANTICIPATED_ERRORS",
@@ -109,11 +112,8 @@ def reports_dir() -> Path:
     return _REPORTS_DIR
 
 
-def run_server(mcp: MCPServer, argv: list[str] | None = None) -> None:
-    """Komut satırı argümanlarını okuyup MCP sunucusunu başlatır."""
-    global _REPORTS_DIR
-
-    parser = argparse.ArgumentParser(description=f"{mcp.name} MCP sunucusu")
+def build_parser(name: str) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=f"{name} MCP sunucusu")
     parser.add_argument("--data-dir", default="data", help="Şirket veri dosyalarının dizini")
     parser.add_argument("--reports-dir", default="reports", help="Rapor arşivi dizini")
     parser.add_argument(
@@ -124,20 +124,72 @@ def run_server(mcp: MCPServer, argv: list[str] | None = None) -> None:
     )
     parser.add_argument("--host", default="127.0.0.1", help="HTTP taşımada dinlenecek adres")
     parser.add_argument("--port", type=int, default=8100, help="HTTP taşımada dinlenecek port")
+    parser.add_argument(
+        "--auth-token-file",
+        help="HTTP taşımada istemcilerin 'Authorization: Bearer <token>' ile göndermesi gereken token'ın dosyası "
+        f"(tek satır, en az {MIN_TOKEN_LENGTH} karakter). Ağa açık adreslerde zorunludur.",
+    )
+    parser.add_argument(
+        "--allow-insecure-no-auth",
+        action="store_true",
+        help="Ağa açık bir adresi token olmadan dinlemeye izin verir (kimlik doğrulamayı ters vekil yapıyorsa).",
+    )
+    parser.add_argument("--tls-cert", help="HTTPS için sertifika dosyası (PEM); --tls-key ile birlikte verilir.")
+    parser.add_argument("--tls-key", help="HTTPS için özel anahtar dosyası (PEM).")
+    parser.add_argument(
+        "--allowed-host",
+        action="append",
+        default=[],
+        metavar="HOST[:PORT]",
+        help="DNS rebinding koruması için kabul edilecek Host başlığı (tekrarlanabilir; ör. mcp.sirket.local:*).",
+    )
+    for setting, flag in PRIVACY_FLAGS.items():
+        parser.add_argument(flag, dest=setting, action="store_true", help=f"Gizlilik modu: {setting}")
     parser.add_argument("--log-level", default="WARNING")
-    args, _unknown = parser.parse_known_args(argv)
+    return parser
+
+
+def run_server(mcp: MCPServer, argv: list[str] | None = None) -> None:
+    """Komut satırı argümanlarını okuyup MCP sunucusunu başlatır."""
+    global _REPORTS_DIR
+
+    parser = build_parser(mcp.name)
+    args, unknown = parser.parse_known_args(argv)
+    if unknown and args.transport != "stdio":
+        # Yanlış yazılmış bir güvenlik seçeneği (ör. --auth-token-file) sessizce yok sayılıp sunucu korumasız açılmasın.
+        parser.error(f"bilinmeyen seçenekler: {' '.join(unknown)}")
 
     # stdio taşımasında stdout protokol kanalıdır; günlükler stderr'e yazılır.
     logging.basicConfig(level=args.log_level.upper(), format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    if unknown:
+        logger.warning("Bilinmeyen seçenekler yok sayıldı: %s", " ".join(unknown))
 
-    configure_store(Path(args.data_dir).expanduser().resolve())
+    privacy = PrivacyPolicy(**{setting: getattr(args, setting) for setting in PRIVACY_FLAGS})
+    configure_store(Path(args.data_dir).expanduser().resolve(), privacy=privacy)
     _REPORTS_DIR = Path(args.reports_dir).expanduser().resolve()
 
-    # MCP SDK 2.x'te taşıma ayarları (host/port) sunucu nesnesinde değil, run() çağrısında verilir.
     if args.transport == "stdio":
         mcp.run(transport="stdio")
-    else:
-        mcp.run(transport=args.transport, host=args.host, port=args.port)
+        return
+
+    from export_intel.mcp_servers._http import HTTPSecurityError, load_auth_token, serve_http
+
+    try:
+        token = load_auth_token(args.auth_token_file)
+        serve_http(
+            mcp,
+            args.transport,
+            host=args.host,
+            port=args.port,
+            token=token,
+            allowed_hosts=args.allowed_host,
+            allow_insecure_no_auth=args.allow_insecure_no_auth,
+            tls_cert=args.tls_cert,
+            tls_key=args.tls_key,
+            log_level=args.log_level,
+        )
+    except HTTPSecurityError as exc:
+        parser.error(str(exc))
 
 
 # ---------------------------------------------------------------------------

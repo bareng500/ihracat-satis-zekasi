@@ -12,6 +12,8 @@ import socket
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -21,6 +23,7 @@ from export_intel.agents.base import validate_arguments
 from export_intel.config import MCPServerConfig, load_config
 from export_intel.mcp_client.manager import MCPConnectionManager
 from export_intel.reporting import ReportWriter
+from export_intel.security import create_token_file
 
 pytestmark = pytest.mark.integration
 
@@ -44,45 +47,88 @@ def _wait_for_port(port: int, process: subprocess.Popen, log: Path, timeout: flo
     pytest.fail(f"HTTP sunucusu {timeout} saniyede açılmadı:\n{log.read_text(errors='replace')}")
 
 
-def test_streamable_http_server_end_to_end(sample_dir: Path, tmp_path: Path) -> None:
-    """``--transport streamable-http`` ile başlatılan sunucuya HTTP üzerinden (başlıklarla) bağlanılır."""
+@contextmanager
+def _http_server(log: Path, *args: str) -> Iterator[int]:
+    """ERP sunucusunu streamable HTTP ile alt süreç olarak başlatır ve portunu verir."""
     port = _free_port()
-    log = tmp_path / "server.log"
     with log.open("w", encoding="utf-8") as stderr:
         process = subprocess.Popen(
             [
                 sys.executable, "-m", "export_intel.mcp_servers.erp_server",
-                "--transport", "streamable-http", "--port", str(port), "--data-dir", str(sample_dir),
+                "--transport", "streamable-http", "--port", str(port), *args,
             ],
             stdout=subprocess.DEVNULL,
             stderr=stderr,
         )
         try:
             _wait_for_port(port, process, log)
-            server = MCPServerConfig(
-                name="erp_http",
-                transport="http",
-                url=f"http://127.0.0.1:{port}/mcp",
-                headers={"X-Test": "1"},
-                pass_data_paths=False,
-            )
-
-            async def scenario():
-                async with MCPConnectionManager({"erp_http": server}) as mcp:
-                    await mcp.connect(["erp_http"])
-                    if not mcp.connected_servers:
-                        return mcp.failed_servers, None, None
-                    coverage = await mcp.call_tool("erp_http__get_data_coverage", {})
-                    error = await mcp.call_tool("erp_http__get_sales_summary", {"group_by": ["renk"]})
-                    return mcp.failed_servers, coverage, error
-
-            failed, coverage, error = asyncio.run(asyncio.wait_for(scenario(), timeout=120))
+            yield port
         finally:
             process.terminate()
             try:
                 process.wait(timeout=30)
             except subprocess.TimeoutExpired:  # pragma: no cover
                 process.kill()
+
+
+def test_http_server_requires_the_bearer_token(sample_dir: Path, tmp_path: Path) -> None:
+    """Token'lı sunucuya yalnızca doğru token ile bağlanılır; gizlilik bayrakları sonuçlara uygulanır."""
+    valid, wrong = create_token_file(tmp_path / "dogru.token"), create_token_file(tmp_path / "yanlis.token")
+    log = tmp_path / "server.log"
+    with _http_server(
+        log, "--data-dir", str(sample_dir), "--auth-token-file", str(valid), "--pseudonymize-sales-reps"
+    ) as port:
+
+        async def query(token_file: Path | None):
+            config = MCPServerConfig(
+                name="erp",
+                transport="http",
+                url=f"http://127.0.0.1:{port}/mcp",
+                bearer_token_file=str(token_file) if token_file else None,
+                startup_timeout_seconds=20,
+            )
+            async with MCPConnectionManager({"erp": config}) as mcp:
+                await mcp.connect()
+                if not mcp.connected_servers:
+                    return mcp.failed_servers, None
+                result = await mcp.call_tool("erp__get_sales_summary", {"group_by": ["sales_rep"]})
+                return mcp.failed_servers, result
+
+        def run(token_file: Path | None):
+            return asyncio.run(asyncio.wait_for(query(token_file), timeout=120))
+
+        failed, result = run(valid)
+        assert result is not None, f"Bağlanılamadı: {failed}\n{log.read_text(errors='replace')}"
+        rows = json.loads(result.text)["data"]
+        assert rows and all(row["sales_rep"].startswith("Temsilci-") for row in rows)
+
+        for token_file in (wrong, None):
+            failed, result = run(token_file)
+            assert result is None and "erp" in failed
+
+
+def test_streamable_http_server_end_to_end(sample_dir: Path, tmp_path: Path) -> None:
+    """``--transport streamable-http`` ile başlatılan sunucuya HTTP üzerinden (başlıklarla) bağlanılır."""
+    log = tmp_path / "server.log"
+    with _http_server(log, "--data-dir", str(sample_dir)) as port:
+        server = MCPServerConfig(
+            name="erp_http",
+            transport="http",
+            url=f"http://127.0.0.1:{port}/mcp",
+            headers={"X-Test": "1"},
+            pass_data_paths=False,
+        )
+
+        async def scenario():
+            async with MCPConnectionManager({"erp_http": server}) as mcp:
+                await mcp.connect(["erp_http"])
+                if not mcp.connected_servers:
+                    return mcp.failed_servers, None, None
+                coverage = await mcp.call_tool("erp_http__get_data_coverage", {})
+                error = await mcp.call_tool("erp_http__get_sales_summary", {"group_by": ["renk"]})
+                return mcp.failed_servers, coverage, error
+
+        failed, coverage, error = asyncio.run(asyncio.wait_for(scenario(), timeout=120))
 
     assert coverage is not None, f"Bağlanılamadı: {failed}\n{log.read_text(errors='replace')}"
     assert not coverage.is_error

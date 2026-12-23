@@ -56,6 +56,14 @@ def test_server_args_add_data_paths() -> None:
     assert config.args == ["-m", "paket"]  # yapılandırma değiştirilmez
 
 
+def test_server_args_add_privacy_flags_once() -> None:
+    flag = "--redact-contact-details"
+    manager = MCPConnectionManager({}, privacy_args=[flag])
+    assert manager._server_args(server("erp", command="python")) == [flag]
+    assert manager._server_args(server("erp", command="python", args=[flag])) == [flag]
+    assert manager._server_args(server("erp", command="python", pass_data_paths=False)) == []
+
+
 def test_connect_records_failures_without_stopping() -> None:
     configs = {
         "kapali": server("kapali", command="python", enabled=False),

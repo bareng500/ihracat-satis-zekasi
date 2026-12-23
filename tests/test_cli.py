@@ -335,6 +335,82 @@ def test_outcome_without_reports_exits_with_1(invoke, fake_orchestrator) -> None
     assert "[red]çöktü[/red]" in output.text  # hata metni kaçışlanarak yazdırılır
 
 
+def test_question_and_titles_are_not_interpreted_as_markup(invoke, fake_orchestrator, tmp_path: Path) -> None:
+    """Köşeli parantez içeren soru, analiz bittikten sonra çıktıyı çökertmemeli."""
+    fake_orchestrator.outcome = make_outcome(
+        "r",
+        [make_result("sales_performance", title="Rapor [/] başlığı")],
+        kind="question",
+        title="Neden [/red] düştü?",
+        output_dir=str(tmp_path / "[bold]cikti"),
+    )
+    output = invoke("ask", "Neden [/red] düştü?", *C)
+    assert output.exit_code == 0, output.exception
+    assert "Neden [/red] düştü?" in output.text
+    assert "Rapor [/] başlığı" in output.text
+
+
+# ---------------------------------------------------------------------------
+# Güvenlik ve gizlilik
+# ---------------------------------------------------------------------------
+
+
+def _config_dir(tmp_path: Path, servers: str) -> Path:
+    directory = tmp_path / "config"
+    directory.mkdir()
+    (directory / "settings.yaml").write_text("", encoding="utf-8")
+    (directory / "workflows.yaml").write_text("", encoding="utf-8")
+    (directory / "mcp_servers.yaml").write_text(servers, encoding="utf-8")
+    return directory
+
+
+def test_security_check(invoke, tmp_path: Path) -> None:
+    paths = ("--data-dir", tmp_path / "veri", "--reports-dir", tmp_path / "rapor")
+    output = invoke("security-check", *C, *paths, "--strict")
+    assert output.exit_code == 0, output.text
+    assert "0 hata, 0 uyarı" in output.text
+
+    config = _config_dir(
+        tmp_path,
+        "servers:\n"
+        "  uzak:\n"
+        "    transport: http\n"
+        "    url: http://mcp.example.com/mcp?token=degerbir\n"
+        "    headers: {Authorization: Bearer degeriki}\n",
+    )
+    output = invoke("security-check", "-c", config, *paths)
+    assert output.exit_code == 1
+    assert "insecure-http" in output.text and "plaintext-secret" in output.text
+    as_json = invoke("security-check", "-c", config, *paths, "--json")
+    assert as_json.exit_code == 1
+    assert json.loads(as_json.stdout)["error_count"] == 1
+    listing = invoke("mcp-servers", "-c", config)
+    for text in (output.text, as_json.text, listing.text):
+        assert "degerbir" not in text and "degeriki" not in text  # gizli değerler yazdırılmaz
+
+
+def test_create_token_command(invoke, tmp_path: Path) -> None:
+    path = tmp_path / "erp.token"
+    output = invoke("create-token", path)
+    assert output.exit_code == 0, output.text
+    token = path.read_text(encoding="utf-8").strip()
+    assert len(token) > 30 and token not in output.text
+    assert invoke("create-token", path).exit_code == 1
+    assert path.read_text(encoding="utf-8").strip() == token
+
+
+def test_pseudonyms_command(invoke, sample_dir: Path, tmp_path: Path) -> None:
+    output = invoke("pseudonyms", "--data-dir", sample_dir)
+    assert output.exit_code == 0, output.text
+    assert "Temsilci-" in output.text
+    rows = json.loads(invoke("pseudonyms", "--data-dir", sample_dir, "--json").stdout)
+    assert {row["kind"] for row in rows} == {"sales_rep", "customer"}
+    assert all(row["original"] for row in rows)
+
+    output = invoke("pseudonyms", "--data-dir", tmp_path)
+    assert output.exit_code == 0 and "bulunamadı" in output.text
+
+
 def test_parse_extra() -> None:
     assert cli._parse_extra(["a=1", "b=[1, 2]", "c=metin", "d=", " e =true"]) == {
         "a": 1,

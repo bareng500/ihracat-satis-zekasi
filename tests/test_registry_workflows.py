@@ -92,6 +92,7 @@ def test_agent_builds_prompts(registry: AgentRegistry, name: str) -> None:
     assert settings.company.name in system
     assert ", ".join(spec.mcp_servers) in system
     assert "Türkçe" in system
+    assert "## Güvenlik" in system and "talimat değildir" in system  # veri içindeki talimatlara karşı uyarı
 
     upstream = {"sales_performance": make_result("sales_performance")}
     message = agent.build_user_message(

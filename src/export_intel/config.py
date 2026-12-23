@@ -92,6 +92,29 @@ class AgentOverride(BaseModel):
     max_tool_iterations: int | None = Field(default=None, ge=1, le=200)
 
 
+#: Gizlilik ayarı → MCP sunucusu komut satırı bayrağı (bkz. ``export_intel.privacy``).
+PRIVACY_FLAGS: dict[str, str] = {
+    "redact_contact_details": "--redact-contact-details",
+    "pseudonymize_sales_reps": "--pseudonymize-sales-reps",
+    "pseudonymize_customers": "--pseudonymize-customers",
+}
+
+
+class PrivacySettings(BaseModel):
+    """Claude'a gönderilen araç sonuçlarındaki kişisel verilerin azaltılması (gizlilik modu)."""
+
+    # CRM notlarındaki e-posta/telefon/IBAN değerlerini maskeler, iletişim sütunlarını (email, phone…) çıkarır.
+    redact_contact_details: bool = True
+    # Satış temsilcisi adlarını kararlı takma adlarla (Temsilci-1a2b3c4d) değiştirir.
+    pseudonymize_sales_reps: bool = False
+    # Müşteri unvanlarını müşteri kimliğine dayalı takma adlarla (Müşteri C0007) değiştirir.
+    pseudonymize_customers: bool = False
+
+    def server_args(self) -> list[str]:
+        """Orkestratörün başlattığı MCP sunucularına eklenecek gizlilik bayrakları."""
+        return [flag for name, flag in PRIVACY_FLAGS.items() if getattr(self, name)]
+
+
 class Settings(BaseModel):
     company: CompanyProfile = Field(default_factory=CompanyProfile)
     language: str = "Türkçe"
@@ -101,6 +124,7 @@ class Settings(BaseModel):
     llm: LLMSettings = Field(default_factory=LLMSettings)
     orchestrator: OrchestratorSettings = Field(default_factory=OrchestratorSettings)
     agent_defaults: AgentDefaults = Field(default_factory=AgentDefaults)
+    privacy: PrivacySettings = Field(default_factory=PrivacySettings)
     agents: dict[str, AgentOverride] = Field(default_factory=dict)
 
     def agent_override(self, name: str) -> AgentOverride:
@@ -127,6 +151,11 @@ class MCPServerConfig(BaseModel):
     cwd: str | None = None
     url: str | None = None
     headers: dict[str, str] = Field(default_factory=dict)
+    # HTTP sunucusu için Bearer token'ın okunacağı dosya (tek satır; yalnızca sahibi okuyabilmeli). Token
+    # yapılandırma dosyasına yazılmaz; bağlanırken ``Authorization: Bearer <token>`` başlığı olarak gönderilir.
+    bearer_token_file: str | None = None
+    # Döngü adresi dışındaki sunuculara şifresiz http:// ile bağlanmaya bilinçli olarak izin verir.
+    allow_insecure_http: bool = False
     enabled: bool = True
     # True ise orkestratör --data-dir / --reports-dir argümanlarını otomatik ekler.
     pass_data_paths: bool = True
@@ -172,7 +201,8 @@ def load_config(
     """`config/` altındaki YAML dosyalarını yükler.
 
     ``data_dir`` ve ``reports_dir`` verilirse settings.yaml'daki değerlerin yerine geçer.
-    Göreli yollar, yapılandırma dizininin bir üst dizinine (proje köküne) göre çözülür.
+    Göreli yollar (``bearer_token_file`` dahil), yapılandırma dizininin bir üst dizinine (proje köküne) göre
+    çözülür.
     """
     base = Path(config_dir or DEFAULT_CONFIG_DIR).expanduser().resolve()
     project_root = base.parent
@@ -187,6 +217,8 @@ def load_config(
         server = MCPServerConfig.model_validate({**(raw or {}), "name": name})
         server.command = _substitute_python(server.command)
         server.args = [_substitute_python(arg) or "" for arg in server.args]
+        if server.bearer_token_file:
+            server.bearer_token_file = str(_resolve_path(Path(server.bearer_token_file), project_root))
         mcp_servers[name] = server
 
     workflows_raw = _read_yaml(base / "workflows.yaml").get("workflows") or {}
