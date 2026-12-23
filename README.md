@@ -768,13 +768,34 @@ olmadan başlatılan bir analizin anlaşılır bir hatayla durduğu da denetleni
 güvenlik açıklarına karşı taranır.
 
 CI gerçek Claude API'sine istek göndermez. Yeni bir sürümü kullanmadan önce örnek veriyle bir ajanı gerçek API ile
-çalıştırıp raporu inceleyin (ücretlidir): `export-intel run sales_performance --max-cost 2`
+çalıştırıp raporu inceleyin (ücretlidir): bilgisayarınızda `export-intel run sales_performance --max-cost 2` ile veya
+aşağıdaki iş akışıyla.
+
+### Canlı API testi (ücretli)
+
+[`.github/workflows/canli-test.yml`](.github/workflows/canli-test.yml) örnek veriyi üretir, seçilen ajanı gerçek Claude
+API'si ile çalıştırır ve sonucu denetler: ajan tamamlandı mı, veri araçlarını çağırdı mı, raporda bulgu ve metrik var mı.
+Yalnızca elle başlatılır; push veya pull request ile çalışmaz.
+
+1. [Claude Console](https://platform.claude.com/) üzerinden bu test için ayrı bir API anahtarı oluşturun. Anahtarı
+   [harcama sınırı](https://platform.claude.com/docs/en/manage-claude/workspaces#setting-workspace-limits) olan ayrı bir
+   çalışma alanında (workspace) açarsanız harcama o sınırı geçemez.
+2. Depoda **Settings → Secrets and variables → Actions → New repository secret** ile `ANTHROPIC_API_KEY` adıyla ekleyin.
+3. **Actions → Canlı API testi (ücretli) → Run workflow** ile ajanı ve harcama sınırını (varsayılan 2 USD) seçip başlatın.
+
+Rapor, tahmini maliyet ve karşılaştırma için gösterge panosu çalıştırmanın özet sayfasında görünür; dosyalar 14 gün
+boyunca `canli-rapor` adıyla indirilebilir. Anahtar tanımlı değilse iş, Claude API'sine istek göndermeden durur.
+
+> Depo herkese açıksa bu kayıtları ve raporu herkes görebilir. İş akışı bu yüzden yalnızca sentetik veri kullanır; gerçek
+> şirket verisiyle çalışacak şekilde değiştirmeyin.
 
 ## Proje yapısı
 
 ```text
 ihracat-satis-zekasi/
-├── .github/workflows/ci.yml    # GitHub Actions: lint + test matrisi + paket + CLI duman testi
+├── .github/workflows/
+│   ├── ci.yml                  # GitHub Actions: lint + test matrisi + paket + CLI duman testi
+│   └── canli-test.yml          # elle başlatılan, ücretli canlı API testi (örnek veriyle)
 ├── config/
 │   ├── settings.yaml           # şirket, model, orkestratör ve ajan ayarları
 │   ├── mcp_servers.yaml        # MCP sunucu tanımları

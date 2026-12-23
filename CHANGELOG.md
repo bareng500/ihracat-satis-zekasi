@@ -3,6 +3,13 @@
 Bu dosya projedeki önemli değişiklikleri listeler. Sürümler [Anlamsal Sürümleme](https://semver.org/lang/tr/)
 kurallarını izler.
 
+## [Yayınlanmadı]
+
+### Eklenenler
+
+- **Canlı API testi:** Bir ajanı örnek veriyle gerçek Claude API'si üzerinde çalıştırıp sonucu denetleyen, elle başlatılan
+  GitHub Actions iş akışı (`canli-test.yml`). Ücretlidir; harcama sınırı varsayılan olarak 2 USD'dir.
+
 ## [0.6.0] — 2026-12-23
 
 Bu sürüm yeni analiz eklemez; gerçek şirket verisiyle ve ücretli API ile güvenle kullanılabilmesi için veri okuma,

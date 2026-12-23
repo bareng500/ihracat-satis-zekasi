@@ -1,0 +1,138 @@
+name: Canlı API testi (ücretli)
+
+# Bir ajanı gerçek Claude API'si ile, sentetik örnek veriyle çalıştırır. Ücret doğurduğu için yalnızca elle başlatılır.
+# Depo herkese açıksa kayıtlar, özet ve rapor da herkese açıktır: burada gerçek şirket verisi kullanmayın.
+
+on:
+  workflow_dispatch:
+    inputs:
+      agent:
+        description: Çalıştırılacak ajan
+        type: choice
+        default: sales_performance
+        options:
+          - sales_performance
+          - product_profitability
+          - customer_profitability
+          - currency_risk
+          - logistics_cost
+          - credit_risk
+          - anomaly_detection
+      max_cost:
+        description: Tahmini harcama sınırı (USD)
+        type: choice
+        default: "2"
+        options: ["1", "2", "5"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: canli-test
+  cancel-in-progress: false
+
+jobs:
+  live:
+    name: ${{ inputs.agent }} (en çok ~${{ inputs.max_cost }} USD)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    env:
+      agent: ${{ inputs.agent }}
+      max_cost: ${{ inputs.max_cost }}
+      COLUMNS: "120"
+    steps:
+      - name: API anahtarı tanımlı mı?
+        env:
+          key_defined: ${{ secrets.ANTHROPIC_API_KEY != '' }}
+        run: |
+          if [ "$key_defined" != "true" ]; then
+            echo "::error::ANTHROPIC_API_KEY tanımlı değil. Settings → Secrets and variables → Actions bölümünden ekleyin (README → Canlı API testi). Claude API'sine istek gönderilmedi."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Kur
+        run: python -m pip install .
+
+      - name: Örnek veriyi hazırla ve denetle
+        run: |
+          export-intel sample-data --output ornek-veri
+          export-intel validate-data --data-dir ornek-veri --strict
+          export-intel kpi --data-dir ornek-veri | tee kpi.log
+
+      - name: Ajanı gerçek API ile çalıştır
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          export-intel run "$agent" --data-dir ornek-veri --reports-dir canli-rapor --max-cost "$max_cost" 2>&1 | tee run.log
+
+      - name: Sonucu denetle
+        run: |
+          run_dir=$(dirname canli-rapor/*/run.json)
+          jq -r --slurpfile result "$run_dir/agents/$agent.json" '
+            $result[0] as $r
+            | (if $r.status != "completed" then "Ajan tamamlanmadı: \($r.status) \($r.error // "")" else empty end),
+              (if ($r.tool_calls | length) == 0 then "Ajan hiçbir veri aracı çağırmadı." else empty end),
+              (if ($r.report.key_findings // [] | length) == 0 then "Raporda bulgu yok." else empty end),
+              (if ($r.report.metrics // [] | length) == 0 then "Raporda metrik yok." else empty end),
+              (if (.failed_servers | length) > 0 then "Bağlanılamayan MCP sunucuları: \(.failed_servers | keys | join(", "))" else empty end)
+          ' "$run_dir/run.json" > problems.log
+          jq -r '.tool_calls[] | select(.is_error) | "::warning::Araç hatası: \(.tool)"' "$run_dir/agents/$agent.json"
+          sed 's/^/::error::/' problems.log
+          test ! -s problems.log
+
+      - name: Özet
+        if: ${{ always() }}
+        run: |
+          {
+            if ls canli-rapor/*/run.json > /dev/null 2>&1; then
+              run_dir=$(dirname canli-rapor/*/run.json)
+              jq -r '
+                "| Ajan | Durum | Model | Tur | Araç çağrısı | Çıktı token | Tahmini maliyet |",
+                "|---|---|---|---|---|---|---|",
+                (.agents | to_entries[] | "| \(.key) | \(.value.status) | \(.value.model) | \(.value.iterations) | \(.value.tool_calls) | \(.value.usage.output_tokens) | \(.value.usage.cost_usd * 100 | round / 100) USD |")
+              ' "$run_dir/run.json"
+              echo
+              echo "Rapordaki rakamları aşağıdaki gösterge panosuyla karşılaştırın; pano rakamları model kullanmadan hesaplanır."
+              echo
+              echo "<details><summary>Gösterge panosu (kpi)</summary>"
+              echo
+              echo '```text'
+              cat kpi.log
+              echo '```'
+              echo
+              echo "</details>"
+              echo
+              cat "$run_dir/agents/$agent.md"
+            else
+              echo "Rapor oluşmadı."
+              if [ -f run.log ]; then
+                echo
+                echo '```text'
+                tail -n 40 run.log
+                echo '```'
+              fi
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Raporu sakla
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: canli-rapor
+          path: |
+            canli-rapor/
+            run.log
+            kpi.log
+          if-no-files-found: ignore
+          retention-days: 14
