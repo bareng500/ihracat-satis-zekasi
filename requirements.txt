@@ -1,6 +1,6 @@
-anthropic>=1.14
+anthropic>=2.25,<3
 mcp>=2.4,<3
-httpx2>=2.5
+httpx2>=2.5,<3
 pandas>=2.1
 numpy>=1.26
 statsmodels>=0.14

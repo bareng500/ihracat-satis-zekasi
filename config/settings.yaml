@@ -8,7 +8,7 @@
 company:
   name: "Örnek İhracat A.Ş."
   home_country: "Türkiye"
-  base_currency: "USD"          # Raporlama para birimi (veri setindeki *_usd sütunları)
+  base_currency: "USD"          # Raporlama para birimi; veri setindeki *_usd sütunları nedeniyle yalnızca USD
   local_currency: "TRY"         # Maliyetlerin büyük kısmının oluştuğu yerel para birimi
   industry: "Endüstriyel ürün imalatı ve ihracatı"
   fiscal_year_start_month: 1
@@ -35,6 +35,10 @@ llm:
   prompt_caching: true
   request_timeout_seconds: 600
   max_retries: 3
+  # Tahmini maliyet yerleşik liste fiyatlarıyla hesaplanır. Fiyat değişirse, anlaşmalı
+  # fiyatınız varsa veya listede olmayan bir model kullanırsanız (USD / milyon token):
+  # prices:
+  #   claude-opus-5-5: {input: 4, output: 20, cache_write: 5, cache_read: 0.20}
 
 # ---------------------------------------------------------------------
 #  Orkestratör (planlayıcı) ayarları
@@ -44,6 +48,9 @@ orchestrator:
   effort: "high"
   max_parallel_agents: 4        # Aynı anda çalışabilecek ajan sayısı
   default_lookback_months: 12   # Tarih verilmezse son N tam ay analiz edilir
+  # Çalıştırma başına tahmini harcama sınırı (USD); null → sınır yok. Sınır dolunca
+  # yeni ajan başlatılmaz, çalışan ajanlar eldeki veriyle raporunu tamamlar.
+  max_cost_usd: null            # komut satırında: --max-cost 10
 
 # ---------------------------------------------------------------------
 #  Gizlilik — Claude'a gönderilen araç sonuçlarındaki kişisel veriler

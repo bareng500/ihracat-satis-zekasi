@@ -246,6 +246,26 @@ def test_disabled_agent_is_skipped_in_workflow(config) -> None:
     outcome = asyncio.run(orchestrator.run_workflow("monthly_review", PARAMS))
     assert "credit_risk" not in outcome.results
     assert len(outcome.results) == 5
+    assert outcome.warnings == ["Devre dışı olduğu için atlanan ajanlar: credit_risk."]
+
+
+def test_misspelled_agent_in_workflow_is_an_error(config) -> None:
+    config.workflows["customer_360"].steps[0].agent = "customer_segmentatoin"
+    orchestrator, llm = make_orchestrator(config)
+    with pytest.raises(KeyError, match="customer_segmentatoin"):
+        asyncio.run(orchestrator.run_workflow("customer_360", PARAMS))
+    config.workflows["monthly_review"].synthesizer = "yonetici"
+    with pytest.raises(KeyError, match="yonetici"):
+        asyncio.run(orchestrator.run_workflow("monthly_review", PARAMS))
+    assert llm.calls == []
+
+
+def test_workflow_with_only_disabled_agents(config) -> None:
+    for step in config.workflows["customer_360"].steps:
+        config.settings.agents[step.agent] = AgentOverride(enabled=False)
+    orchestrator, _ = make_orchestrator(config)
+    with pytest.raises(PreflightError, match="etkin ajan yok"):
+        asyncio.run(orchestrator.run_workflow("customer_360", PARAMS))
 
 
 def test_disabled_synthesizer_is_not_run(config) -> None:

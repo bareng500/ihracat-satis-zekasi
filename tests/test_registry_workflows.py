@@ -12,7 +12,7 @@ from export_intel.agents._periods import comparison_context, previous_period, sa
 from export_intel.agents.base import AgentRequest, AgentSpec, BaseAgent
 from export_intel.agents.catalog import BUILTIN_AGENTS
 from export_intel.agents.registry import AgentRegistry, register
-from export_intel.config import AgentOverride, Settings, load_config
+from export_intel.config import AgentOverride, ConfigError, Settings, load_config
 from export_intel.orchestrator.scheduling import execution_order
 from export_intel.schemas import AnalysisParams
 
@@ -60,6 +60,13 @@ def test_disabled_agents_are_excluded() -> None:
     assert "export_incentives" not in registry
     with pytest.raises(KeyError, match="Bilinmeyen veya devre dışı ajan"):
         registry.spec("export_incentives")
+    assert registry.is_disabled("export_incentives") and not registry.is_disabled("credit_risk")
+
+
+def test_unknown_agent_in_settings_is_rejected() -> None:
+    settings = Settings(agents={"export_incentive": AgentOverride(enabled=False)})
+    with pytest.raises(ConfigError, match="'export_incentives' mi demek istediniz"):
+        AgentRegistry.default(settings)
 
 
 def test_register_rejects_duplicate_names(registry: AgentRegistry) -> None:

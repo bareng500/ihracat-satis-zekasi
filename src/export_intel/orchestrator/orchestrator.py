@@ -118,9 +118,10 @@ class Orchestrator:
     def _synthesizer(self, candidate: str | None, steps: list[Step]) -> str | None:
         if not candidate:
             return None
-        if candidate not in self.registry:
-            logger.warning("Sentez ajanı bulunamadı veya devre dışı: %s", candidate)
+        if self.registry.is_disabled(candidate):
+            logger.warning("Sentez ajanı devre dışı: %s", candidate)
             return None
+        self.registry.spec(candidate)  # tanımsız sentez ajanı (yazım hatası) hata verir
         if any(step.agent == candidate for step in steps):
             return None
         return candidate
@@ -176,12 +177,9 @@ class Orchestrator:
             available = ", ".join(sorted(self.config.workflows))
             raise KeyError(f"Bilinmeyen iş akışı: '{name}'. Tanımlı iş akışları: {available}") from exc
 
-        steps: list[Step] = []
-        for step in workflow.steps:
-            if step.agent not in self.registry:
-                logger.warning("'%s' iş akışındaki '%s' ajanı devre dışı veya tanımsız; atlanıyor.", name, step.agent)
-                continue
-            steps.append(Step(step.agent, step.task))
+        # Devre dışı bırakılan ajan atlanır; tanımsız ajan (yazım hatası) _execute içinde hata verir.
+        steps = [Step(step.agent, step.task) for step in workflow.steps if not self.registry.is_disabled(step.agent)]
+        skipped = [step.agent for step in workflow.steps if self.registry.is_disabled(step.agent)]
 
         outcome = RunOutcome(
             run_id=new_run_id(),
@@ -189,6 +187,7 @@ class Orchestrator:
             title=workflow.title,
             workflow=name,
             params=params or self.default_params(),
+            warnings=[f"Devre dışı olduğu için atlanan ajanlar: {', '.join(skipped)}."] if skipped else [],
         )
         return await self._execute(outcome, steps, synthesizer=self._synthesizer(workflow.synthesizer, steps))
 

@@ -6,17 +6,19 @@
 - ``mcp_servers.yaml``  → ajanların bağlandığı MCP sunucuları
 - ``workflows.yaml``    → hazır analiz iş akışları
 
-Tüm ayarlar dosyalardan ve komut satırı seçeneklerinden gelir.
+Tüm ayarlar dosyalardan ve komut satırı seçeneklerinden gelir. Tanınmayan anahtarlar hata verir: yanlış yazılan bir
+gizlilik veya harcama ayarı sessizce varsayılana dönmemelidir.
 """
 
 from __future__ import annotations
 
+import difflib
 import sys
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from export_intel.pricing import ModelPrice
 
@@ -26,14 +28,80 @@ DEFAULT_CONFIG_DIR = Path("config")
 PYTHON_PLACEHOLDER = "${PYTHON}"
 
 
+LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+
+
+class ConfigError(ValueError):
+    """Yapılandırma dosyalarındaki hata."""
+
+
+class StrictModel(BaseModel):
+    """Tanınmayan anahtarları reddeden ayar modeli."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+ModelT = TypeVar("ModelT", bound=StrictModel)
+
+
+def suggestion(name: str, known: list[str]) -> str:
+    """Yanlış yazılmış ad için " 'x' mi demek istediniz?" eki (yakın bir ad yoksa boş)."""
+    close = difflib.get_close_matches(name, known, n=1)
+    return f" '{close[0]}' mi demek istediniz?" if close else ""
+
+
 def _read_yaml(path: Path) -> dict[str, Any]:
     if not path.exists():
-        raise FileNotFoundError(f"Yapılandırma dosyası bulunamadı: {path}")
-    with path.open("r", encoding="utf-8") as handle:
-        data = yaml.safe_load(handle) or {}
+        raise FileNotFoundError(
+            f"Yapılandırma dosyası bulunamadı: {path}. Varsayılan dosyaları `export-intel init` oluşturur."
+        )
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8-sig")) or {}
+    except (yaml.YAMLError, UnicodeDecodeError) as exc:
+        raise ConfigError(f"{path} okunamadı: {exc}") from exc
     if not isinstance(data, dict):
-        raise ValueError(f"{path} bir YAML nesnesi (anahtar-değer) içermelidir.")
+        raise ConfigError(f"{path} bir YAML nesnesi (anahtar-değer) içermelidir.")
     return data
+
+
+def _known_fields(model: type[BaseModel], location: tuple[Any, ...]) -> list[str]:
+    """Hata konumundaki ayar bölümünün geçerli anahtarları."""
+    current: Any = model
+    for part in location:
+        field = current.model_fields.get(part) if isinstance(current, type) and issubclass(current, BaseModel) else None
+        if field is None:
+            return []
+        current = field.annotation
+    return list(current.model_fields) if isinstance(current, type) and issubclass(current, BaseModel) else []
+
+
+def _parse(model: type[ModelT], data: Any, path: Path, prefix: str = "") -> ModelT:
+    """Bölümü modele dönüştürür; hataları dosya ve anahtar adıyla birlikte tek bir ``ConfigError`` olarak bildirir."""
+    if not isinstance(data, dict):
+        raise ConfigError(f"{path}: '{prefix.rstrip('.')}' anahtar-değer çiftleri içermelidir.")
+    try:
+        return model.model_validate(data)
+    except ValidationError as exc:
+        problems = []
+        for error in exc.errors():
+            key = prefix + ".".join(str(part) for part in error["loc"])
+            if error["type"] == "extra_forbidden":
+                hint = suggestion(str(error["loc"][-1]), _known_fields(model, error["loc"][:-1]))
+                problems.append(f"'{key}' tanınmayan bir ayar.{hint}")
+            else:
+                problems.append(f"'{key}': {error['msg']}")
+        raise ConfigError(f"{path}: " + "; ".join(problems)) from exc
+
+
+def _section(path: Path, name: str) -> dict[str, Any]:
+    """Tek bir üst düzey anahtarı (``servers`` / ``workflows``) olan dosyanın içeriği."""
+    data = _read_yaml(path)
+    if unknown := sorted(str(key) for key in data if key != name):
+        raise ConfigError(f"{path}: tanınmayan bölüm: {', '.join(unknown)}. Yalnızca '{name}' bölümü bulunabilir.")
+    section = data.get(name) or {}
+    if not isinstance(section, dict):
+        raise ConfigError(f"{path}: '{name}' anahtar-değer çiftleri içermelidir.")
+    return section
 
 
 def _resolve_path(path: Path, root: Path) -> Path:
@@ -56,7 +124,7 @@ def _substitute_python(value: str | None) -> str | None:
 # ---------------------------------------------------------------------------
 
 
-class CompanyProfile(BaseModel):
+class CompanyProfile(StrictModel):
     name: str = "Örnek İhracat A.Ş."
     home_country: str = "Türkiye"
     base_currency: str = "USD"
@@ -64,8 +132,17 @@ class CompanyProfile(BaseModel):
     industry: str = "Genel imalat ve ihracat"
     fiscal_year_start_month: int = Field(default=1, ge=1, le=12)
 
+    @field_validator("base_currency")
+    @classmethod
+    def _only_usd(cls, value: str) -> str:
+        # Tablolardaki ve araçlardaki bütün tutarlar *_usd alanlarındadır; başka bir ad yalnızca etiketi değiştirir,
+        # raporlarda USD tutarların başka para birimiyle yazılmasına yol açar.
+        if value.strip().upper() != "USD":
+            raise ValueError("raporlama para birimi şu an yalnızca USD olabilir (veri setindeki *_usd sütunları)")
+        return "USD"
 
-class LLMSettings(BaseModel):
+
+class LLMSettings(StrictModel):
     default_model: str = "claude-opus-5-5"
     default_effort: Effort = "medium"
     max_tokens: int = Field(default=64000, ge=1024, le=128000)
@@ -77,7 +154,7 @@ class LLMSettings(BaseModel):
     prices: dict[str, ModelPrice] = Field(default_factory=dict)
 
 
-class OrchestratorSettings(BaseModel):
+class OrchestratorSettings(StrictModel):
     model: str | None = None
     effort: Effort = "high"
     max_parallel_agents: int = Field(default=4, ge=1, le=32)
@@ -86,12 +163,12 @@ class OrchestratorSettings(BaseModel):
     max_cost_usd: float | None = Field(default=None, gt=0)
 
 
-class AgentDefaults(BaseModel):
+class AgentDefaults(StrictModel):
     max_tool_iterations: int = Field(default=20, ge=1, le=200)
     max_tool_result_chars: int = Field(default=60000, ge=1000)
 
 
-class AgentOverride(BaseModel):
+class AgentOverride(StrictModel):
     enabled: bool = True
     model: str | None = None
     effort: Effort | None = None
@@ -106,7 +183,7 @@ PRIVACY_FLAGS: dict[str, str] = {
 }
 
 
-class PrivacySettings(BaseModel):
+class PrivacySettings(StrictModel):
     """Claude'a gönderilen araç sonuçlarındaki kişisel verilerin azaltılması (gizlilik modu)."""
 
     # CRM notlarındaki e-posta/telefon/IBAN değerlerini maskeler, iletişim sütunlarını (email, phone…) çıkarır.
@@ -121,7 +198,7 @@ class PrivacySettings(BaseModel):
         return [flag for name, flag in PRIVACY_FLAGS.items() if getattr(self, name)]
 
 
-class Settings(BaseModel):
+class Settings(StrictModel):
     company: CompanyProfile = Field(default_factory=CompanyProfile)
     language: str = "Türkçe"
     data_dir: Path = Path("data")
@@ -132,6 +209,14 @@ class Settings(BaseModel):
     agent_defaults: AgentDefaults = Field(default_factory=AgentDefaults)
     privacy: PrivacySettings = Field(default_factory=PrivacySettings)
     agents: dict[str, AgentOverride] = Field(default_factory=dict)
+
+    @field_validator("log_level")
+    @classmethod
+    def _known_level(cls, value: str) -> str:
+        level = value.strip().upper()
+        if level not in LOG_LEVELS:
+            raise ValueError(f"geçersiz günlük düzeyi {value!r}; seçenekler: {', '.join(LOG_LEVELS)}")
+        return level
 
     def agent_override(self, name: str) -> AgentOverride:
         return self.agents.get(name) or AgentOverride()
@@ -146,7 +231,7 @@ class Settings(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-class MCPServerConfig(BaseModel):
+class MCPServerConfig(StrictModel):
     name: str
     description: str = ""
     transport: Literal["stdio", "http"] = "stdio"
@@ -175,12 +260,12 @@ class MCPServerConfig(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-class WorkflowStep(BaseModel):
+class WorkflowStep(StrictModel):
     agent: str
     task: str | None = None
 
 
-class WorkflowConfig(BaseModel):
+class WorkflowConfig(StrictModel):
     name: str
     title: str
     description: str = ""
@@ -200,6 +285,11 @@ class AppConfig(BaseModel):
     workflows: dict[str, WorkflowConfig]
 
 
+def _named(raw: Any, name: str) -> Any:
+    """Bölümün anahtarını modelin ``name`` alanına taşır (sözlük olmayan değerler hata mesajı için aynen kalır)."""
+    return {**raw, "name": name} if isinstance(raw, dict) else raw or {"name": name}
+
+
 def load_config(
     config_dir: str | Path | None = None,
     *,
@@ -215,23 +305,25 @@ def load_config(
     base = Path(config_dir or DEFAULT_CONFIG_DIR).expanduser().resolve()
     project_root = base.parent
 
-    settings = Settings.model_validate(_read_yaml(base / "settings.yaml"))
+    settings_path = base / "settings.yaml"
+    settings = _parse(Settings, _read_yaml(settings_path), settings_path)
     settings.data_dir = _resolve_path(Path(data_dir or settings.data_dir), project_root)
     settings.reports_dir = _resolve_path(Path(reports_dir or settings.reports_dir), project_root)
 
-    servers_raw = _read_yaml(base / "mcp_servers.yaml").get("servers") or {}
+    servers_path = base / "mcp_servers.yaml"
     mcp_servers: dict[str, MCPServerConfig] = {}
-    for name, raw in servers_raw.items():
-        server = MCPServerConfig.model_validate({**(raw or {}), "name": name})
+    for name, raw in _section(servers_path, "servers").items():
+        server = _parse(MCPServerConfig, _named(raw, name), servers_path, f"servers.{name}.")
         server.command = _substitute_python(server.command)
         server.args = [_substitute_python(arg) or "" for arg in server.args]
         if server.bearer_token_file:
             server.bearer_token_file = str(_resolve_path(Path(server.bearer_token_file), project_root))
         mcp_servers[name] = server
 
-    workflows_raw = _read_yaml(base / "workflows.yaml").get("workflows") or {}
+    workflows_path = base / "workflows.yaml"
     workflows = {
-        name: WorkflowConfig.model_validate({**(raw or {}), "name": name}) for name, raw in workflows_raw.items()
+        name: _parse(WorkflowConfig, _named(raw, name), workflows_path, f"workflows.{name}.")
+        for name, raw in _section(workflows_path, "workflows").items()
     }
 
     return AppConfig(config_dir=base, settings=settings, mcp_servers=mcp_servers, workflows=workflows)

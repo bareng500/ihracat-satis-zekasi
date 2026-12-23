@@ -2,6 +2,7 @@
 
 Örnekler::
 
+    export-intel init
     export-intel sample-data --output data
     export-intel validate-data
     export-intel kpi --months 12
@@ -31,7 +32,7 @@ from rich.markup import escape
 from rich.table import Table
 
 from export_intel import __version__
-from export_intel.config import AppConfig, load_config
+from export_intel.config import AppConfig, ConfigError, load_config
 from export_intel.llm import LLMCredentialsError, LLMError
 from export_intel.pricing import BudgetError
 from export_intel.schemas import AgentResult, AnalysisParams, RunOutcome
@@ -227,7 +228,7 @@ def _execute(config: AppConfig, runner: Callable[[Any], Awaitable[RunOutcome]]) 
             return asyncio.run(main())
     except KeyError as exc:
         raise fail(f"[red]{escape(str(exc.args[0] if exc.args else exc))}[/red]", 2) from exc
-    except (PreflightError, BudgetError) as exc:
+    except (ConfigError, PreflightError, BudgetError) as exc:
         raise fail(f"[red]Çalıştırma başlatılmadı:[/red] {escape(str(exc))}", 2) from exc
     except PlanningError as exc:
         raise fail(f"[red]Plan oluşturulamadı:[/red] {escape(str(exc))}") from exc
@@ -340,7 +341,11 @@ def list_agents(config_dir: ConfigDirOption = Path("config")) -> None:
     from export_intel.agents.registry import AgentRegistry
 
     config = _load(config_dir, None, None)
-    registry = AgentRegistry.default(config.settings)
+    try:
+        registry = AgentRegistry.default(config.settings)
+    except ConfigError as exc:
+        console.print(f"[red]Yapılandırma hatası:[/red] {escape(str(exc))}")
+        raise typer.Exit(2) from exc
     table = Table(title=f"Ajanlar ({len(registry)})")
     table.add_column("Ad", style="bold cyan")
     table.add_column("Görünen ad")
@@ -526,6 +531,28 @@ def ask(
 
 SEVERITY_LABELS = {"error": ("HATA", "red"), "warning": ("UYARI", "yellow"), "info": ("BİLGİ", "cyan")}
 TABLE_STATE_LABELS = {"ok": ("var", "green"), "missing": ("yok", "dim"), "invalid": ("hatalı", "red")}
+
+
+@app.command("init")
+def init_project(
+    directory: Annotated[Path, typer.Argument(help="Çalışma dizini; yoksa oluşturulur.")] = Path("."),
+) -> None:
+    """Çalışma dizinine varsayılan yapılandırma dosyalarını (config/) ve veri sözlüğünü (data/README.md) yazar."""
+    from export_intel.scaffold import write_defaults
+
+    try:
+        written, kept = write_defaults(directory)
+    except OSError as exc:
+        console.print(f"[red]Dosyalar yazılamadı:[/red] {escape(str(exc))}")
+        raise typer.Exit(1) from exc
+    for path in written:
+        console.print(f"[green]Oluşturuldu:[/green] {escape(str(path))}")
+    for path in kept:
+        console.print(f"[dim]Zaten var, değiştirilmedi: {escape(str(path))}[/dim]")
+    console.print(
+        "Sonraki adımlar: config/settings.yaml içindeki şirket bilgilerini düzenleyin, veri dosyalarını data/ dizinine "
+        "koyun ve [bold]export-intel validate-data[/bold] çalıştırın. Denemek için: [bold]export-intel sample-data[/bold]"
+    )
 
 
 @app.command("sample-data")

@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import importlib
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 
 from export_intel.agents.base import AgentSpec, BaseAgent
-from export_intel.config import Settings
+from export_intel.config import ConfigError, Settings, suggestion
 from export_intel.llm import ClaudeClient
 from export_intel.mcp_client.manager import MCPConnectionManager
 
@@ -29,16 +29,31 @@ def _load_builtin_agents() -> None:
 class AgentRegistry:
     """Belirli bir yapılandırma için etkin ajanlar."""
 
-    def __init__(self, classes: dict[str, type[BaseAgent]]) -> None:
+    def __init__(self, classes: dict[str, type[BaseAgent]], *, disabled: Iterable[str] = ()) -> None:
         self._classes = dict(classes)
+        self._disabled = frozenset(disabled)
 
     @classmethod
     def default(cls, settings: Settings | None = None) -> AgentRegistry:
+        """Kayıtlı ajanlar; ``settings`` verilirse devre dışı bırakılanlar hariç.
+
+        ``settings.agents`` altındaki yanlış yazılmış bir ajan adı ``ConfigError`` verir: aksi halde devre dışı
+        bırakıldığı sanılan ajan çalışmaya devam ederdi.
+        """
         _load_builtin_agents()
-        classes = dict(_REGISTRY)
-        if settings is not None:
-            classes = {name: agent for name, agent in classes.items() if settings.agent_override(name).enabled}
-        return cls(classes)
+        if settings is None:
+            return cls(_REGISTRY)
+        for name in settings.agents:
+            if name not in _REGISTRY:
+                raise ConfigError(
+                    f"settings.yaml: 'agents.{name}' tanınmayan bir ajan.{suggestion(name, sorted(_REGISTRY))}"
+                )
+        disabled = [name for name in _REGISTRY if not settings.agent_override(name).enabled]
+        return cls({name: agent for name, agent in _REGISTRY.items() if name not in disabled}, disabled=disabled)
+
+    def is_disabled(self, name: str) -> bool:
+        """Ajan var, ancak ayarlarda devre dışı bırakılmış."""
+        return name in self._disabled
 
     def __contains__(self, name: object) -> bool:
         return name in self._classes

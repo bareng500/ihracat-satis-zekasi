@@ -77,6 +77,29 @@ def test_missing_config_dir_exits_with_2(invoke, tmp_path: Path) -> None:
     output = invoke("agents", "-c", tmp_path / "yok")
     assert output.exit_code == 2
     assert "Yapılandırma hatası" in output.text
+    assert "export-intel init" in output.text
+
+
+def test_init_command(invoke, tmp_path: Path) -> None:
+    output = invoke("init", tmp_path / "proje")
+    assert output.exit_code == 0, output.text
+    assert (tmp_path / "proje" / "config" / "settings.yaml").is_file()
+    assert output.text.count("Oluşturuldu:") == 4
+    assert invoke("agents", "-c", tmp_path / "proje" / "config").exit_code == 0
+
+    output = invoke("init", tmp_path / "proje")
+    assert output.exit_code == 0
+    assert "Oluşturuldu:" not in output.text and "değiştirilmedi" in output.text
+
+
+def test_unknown_agent_in_settings_is_explained(invoke, tmp_path: Path) -> None:
+    invoke("init", tmp_path)
+    (tmp_path / "config" / "settings.yaml").write_text(
+        "agents:\n  credit_rsk:\n    enabled: false\n", encoding="utf-8"
+    )
+    output = invoke("agents", "-c", tmp_path / "config")
+    assert output.exit_code == 2
+    assert "'credit_risk' mi demek istediniz" in output.text
 
 
 # ---------------------------------------------------------------------------
