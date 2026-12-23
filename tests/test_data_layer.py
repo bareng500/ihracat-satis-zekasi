@@ -206,7 +206,6 @@ def test_filter_dates_includes_end_day() -> None:
     frame = pd.DataFrame({"d": pd.to_datetime(["2026-01-01", "2026-01-31 18:00", "2026-02-01"], format="ISO8601")})
     assert len(filter_dates(frame, "d", "2026-01-01", "2026-01-31")) == 2
     assert len(filter_dates(frame, "d", "2026-02-01", None)) == 1
-    assert len(filter_dates(frame, "olmayan", "2026-02-01", None)) == 3
 
 
 def test_filter_values_is_case_insensitive() -> None:

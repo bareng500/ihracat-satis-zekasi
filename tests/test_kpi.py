@@ -79,7 +79,7 @@ def test_default_period_ends_with_the_company_data(kpi_store) -> None:
 
 
 def test_numbers_read_by_assumption_are_noted(make_store) -> None:
-    sale = _sale("I1", "2026-01-10", "C1", "P1", 1, 100.0, "Almanya") | {"quantity": "1.234"}
+    sale = _sale("I1", "2026-01-10", "C1", "P1", 1, 100.0, "Almanya") | {"quantity": "1.234", "net_amount_usd": 100}
     data_store = make_store({"sales": [sale]}, activate=False)
     assert any(note.startswith("sales.quantity: 1 değerin") for note in compute_kpis(data_store).notes)
 
