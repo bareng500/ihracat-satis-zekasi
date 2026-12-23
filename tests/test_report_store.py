@@ -76,6 +76,7 @@ def test_report_summary_and_agent_report(archive: Path) -> None:
 def test_latest_agent_report_skips_failed_and_excluded_runs(archive: Path) -> None:
     latest = reports.get_latest_agent_report("sales_performance")
     assert latest["meta"]["run_id"] == NEW
+    assert latest["meta"]["params"]["start_date"] == "2026-01-01"  # karşılaştırılabilirliği model görebilsin
     previous = reports.get_latest_agent_report("sales_performance", exclude_run_id=NEW)
     assert previous["data"]["report"]["title"] == "Ocak satış raporu"
     # Başarısız (raporsuz) sonuçlar atlanır.

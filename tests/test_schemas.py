@@ -96,6 +96,8 @@ def test_usage_stats() -> None:
     other = UsageStats(requests=1, input_tokens=1, output_tokens=1, cache_read_input_tokens=7)
     stats.merge(other)
     assert stats.model_dump() == {
+        "cost_usd": 0.0,
+        "unpriced_requests": 2,  # model belirtilmedi
         "requests": 3,
         "input_tokens": 151,
         "output_tokens": 16,

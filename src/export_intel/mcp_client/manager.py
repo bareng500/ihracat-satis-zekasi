@@ -251,7 +251,15 @@ class MCPConnectionManager:
         if session is None:
             return ToolCallOutcome(text=f"'{binding.server}' sunucusuna bağlı değil.", is_error=True)
 
-        result = await session.call_tool(binding.tool, arguments=arguments)
+        timeout = self._configs[binding.server].tool_timeout_seconds
+        try:
+            with anyio.fail_after(timeout):
+                result = await session.call_tool(binding.tool, arguments=arguments)
+        except TimeoutError:
+            return ToolCallOutcome(
+                text=f"'{binding.tool}' aracı {timeout:g} saniyede yanıt vermedi. Daha dar filtrelerle yeniden deneyin.",
+                is_error=True,
+            )
         parts: list[str] = []
         for item in result.content:
             if getattr(item, "type", None) == "text":

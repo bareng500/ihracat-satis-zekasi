@@ -18,6 +18,8 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, Field
 
+from export_intel.pricing import ModelPrice
+
 Effort = Literal["low", "medium", "high", "xhigh", "max"]
 
 DEFAULT_CONFIG_DIR = Path("config")
@@ -69,8 +71,10 @@ class LLMSettings(BaseModel):
     max_tokens: int = Field(default=64000, ge=1024, le=128000)
     refusal_fallback: bool = True
     prompt_caching: bool = True
-    request_timeout_seconds: float = 600.0
-    max_retries: int = 3
+    request_timeout_seconds: float = Field(default=600.0, gt=0)
+    max_retries: int = Field(default=3, ge=0)
+    # Model adı → milyon token başına USD fiyatı; yerleşik liste fiyatlarının yerine geçer (bkz. export_intel.pricing).
+    prices: dict[str, ModelPrice] = Field(default_factory=dict)
 
 
 class OrchestratorSettings(BaseModel):
@@ -78,6 +82,8 @@ class OrchestratorSettings(BaseModel):
     effort: Effort = "high"
     max_parallel_agents: int = Field(default=4, ge=1, le=32)
     default_lookback_months: int = Field(default=12, ge=1, le=120)
+    # Bir çalıştırmanın tahmini maliyeti bu tutara (USD) ulaşınca yeni ajan başlatılmaz, çalışanlar raporunu yazar.
+    max_cost_usd: float | None = Field(default=None, gt=0)
 
 
 class AgentDefaults(BaseModel):
@@ -159,7 +165,9 @@ class MCPServerConfig(BaseModel):
     enabled: bool = True
     # True ise orkestratör --data-dir / --reports-dir argümanlarını otomatik ekler.
     pass_data_paths: bool = True
-    startup_timeout_seconds: float = 30.0
+    startup_timeout_seconds: float = Field(default=30.0, gt=0)
+    # Tek bir araç çağrısının en uzun süresi; yanıt vermeyen sunucu ajanı süresiz bekletmesin.
+    tool_timeout_seconds: float = Field(default=120.0, gt=0)
 
 
 # ---------------------------------------------------------------------------

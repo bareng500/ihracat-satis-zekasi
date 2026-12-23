@@ -27,7 +27,8 @@ class ExecutiveSummaryAgent(BaseAgent):
   belirle ve açıkla.
 - `reports__get_latest_agent_report` ile (agent="executive_summary", exclude_run_id = bu çalıştırma) bir
   önceki yönetim raporuna bak; önceki dönemde önerilen aksiyonların durumu ve ana göstergelerdeki değişim
-  hakkında kısa bir karşılaştırma yap. Önceki rapor yoksa bunu belirt.
+  hakkında kısa bir karşılaştırma yap. Önceki raporun `meta.params` içindeki filtreleri (ülke, kategori, müşteri)
+  bu çalıştırmadan farklıysa rakamları karşılaştırma. Önceki rapor yoksa bunu belirt.
 - Ajanların önerilerini birleştir, tekrarları ayıkla ve en fazla 10 aksiyonluk önceliklendirilmiş bir liste
   oluştur (etki × aciliyet). Her aksiyonda sorumlu birim ve beklenen etki olsun.
 - `key_findings` en önemli 5-7 bulguyu içersin; her bulgunun `evidence` alanında kaynak ajanı belirt.

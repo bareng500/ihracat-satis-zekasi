@@ -15,7 +15,8 @@ from typer.testing import CliRunner
 
 import export_intel.orchestrator as orchestrator_package
 from export_intel import __version__, cli
-from export_intel.orchestrator import PlanningError
+from export_intel.llm import LLMCredentialsError, LLMSetupError
+from export_intel.orchestrator import PlanningError, PreflightError
 from export_intel.reporting import ReportWriter
 
 runner = CliRunner()
@@ -219,10 +220,12 @@ class FakeOrchestrator:
     calls: list[tuple[str, tuple, dict]] = []
     configs: list[Any] = []
     outcome: Any = None
-    error: Exception | None = None
+    error: BaseException | None = None
+    partial: Any = None
 
     def __init__(self, config: Any) -> None:
         FakeOrchestrator.configs.append(config)
+        self.partial_outcome = FakeOrchestrator.partial
 
     async def __aenter__(self) -> FakeOrchestrator:
         return self
@@ -251,6 +254,7 @@ def fake_orchestrator(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     FakeOrchestrator.calls = []
     FakeOrchestrator.configs = []
     FakeOrchestrator.error = None
+    FakeOrchestrator.partial = None
     FakeOrchestrator.outcome = make_outcome(
         "20260101-000000-aaaaaa",
         [make_result("sales_performance", title="Satış raporu")],
@@ -324,6 +328,61 @@ def test_errors_are_reported(invoke, fake_orchestrator) -> None:
     output = invoke("ask", "Soru", *C)
     assert output.exit_code == 1
     assert "Plan oluşturulamadı" in output.text
+
+
+@pytest.mark.parametrize(
+    ("error", "exit_code", "texts"),
+    [
+        (PreflightError("Veri dizininde tablo bulunamadı"), 2, ["Çalıştırma başlatılmadı", "tablo bulunamadı"]),
+        (LLMCredentialsError("Kimlik bilgisi yok"), 1, ["Kimlik bilgisi yok", "ant auth login"]),
+        (LLMSetupError("Bakiye yetersiz"), 1, ["Claude API hatası", "Bakiye yetersiz"]),
+        (PermissionError("yazılamıyor"), 1, ["Dosya hatası", "yazılamıyor"]),
+        (KeyboardInterrupt(), 130, ["İptal edildi"]),
+    ],
+)
+def test_run_problems_are_explained(
+    invoke, fake_orchestrator, error: BaseException, exit_code: int, texts: list[str]
+) -> None:
+    fake_orchestrator.error = error
+    output = invoke("workflow", "monthly_review", *C)
+    assert output.exit_code == exit_code, output.text
+    for text in texts:
+        assert text in output.text
+    assert "raporu kaydedildi" not in output.text
+
+
+def test_interrupted_run_points_to_the_saved_reports(invoke, fake_orchestrator, tmp_path: Path) -> None:
+    fake_orchestrator.error = KeyboardInterrupt()
+    fake_orchestrator.partial = make_outcome(
+        "r",
+        [make_result("sales_performance"), make_result("credit_risk", status="failed")],
+        output_dir=str(tmp_path / "cikti"),
+    )
+    output = invoke("workflow", "monthly_review", *C)
+    assert output.exit_code == 130
+    assert "Tamamlanan 1 ajanın raporu kaydedildi" in output.text and "cikti" in output.text
+
+
+def test_missing_synthesis_exits_with_1(invoke, fake_orchestrator) -> None:
+    """Zamanlanmış betikler, yönetici raporunun üretilemediğini çıkış kodundan anlayabilmeli."""
+    fake_orchestrator.outcome = make_outcome(
+        "r",
+        [make_result("sales_performance", title="Satış raporu")],
+        synthesis=make_result("executive_summary", status="failed", error="Sentez yapılamadı"),
+        warnings=["Harcama sınırı doldu"],
+    )
+    output = invoke("workflow", "monthly_review", *C)
+    assert output.exit_code == 1
+    assert "Satış raporu özeti." in output.text  # tamamlanan ajanların özetleri yine gösterilir
+    assert "Uyarı: Harcama sınırı doldu" in output.text
+
+
+def test_max_cost_option(invoke, fake_orchestrator) -> None:
+    output = invoke("workflow", "monthly_review", *C, "--max-cost", "2.5")
+    assert output.exit_code == 0, output.text
+    assert fake_orchestrator.configs[0].settings.orchestrator.max_cost_usd == 2.5
+    assert "Tahmini maliyet" in output.text
+    assert invoke("workflow", "monthly_review", *C, "--max-cost", "0").exit_code == 2
 
 
 def test_outcome_without_reports_exits_with_1(invoke, fake_orchestrator) -> None:

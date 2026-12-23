@@ -21,7 +21,7 @@ from export_intel.reporting import (
     run_directory,
     status_counts,
 )
-from export_intel.reporting.markdown import cell, format_number
+from export_intel.reporting.markdown import cell, cost_text, format_number
 from export_intel.schemas import AgentReport, UsageStats
 
 
@@ -96,6 +96,42 @@ def test_summary_without_synthesis_lists_agent_summaries() -> None:
     text = render_summary_markdown(outcome)
     assert "## Ajan özetleri" in text
     assert "### Sales Performance" in text and "### Credit Risk" in text
+
+
+def test_summary_of_an_incomplete_run() -> None:
+    outcome = make_outcome(
+        "r",
+        [make_result("sales_performance"), make_result("credit_risk", status="failed", error="Hata")],
+        synthesis=make_result("executive_summary", status="failed", error="Sentez yapılamadı"),
+        interrupted="Çalıştırma iptal edildi.",
+        warnings=["Harcama sınırı doldu"],
+    )
+    text = render_summary_markdown(outcome)
+    assert "> **Bu çalıştırma yarıda kaldı:** Çalıştırma iptal edildi." in text
+    assert "> **Uyarı:** Harcama sınırı doldu" in text
+    assert "Sentez yapılamadı" in text
+    assert "## Ajan özetleri" in text and "### Sales Performance" in text
+
+
+def test_cost_text() -> None:
+    assert cost_text(UsageStats(requests=2, cost_usd=1.5)) == "1.50 USD"
+    assert "2 isteğin fiyatı bilinmiyor" in cost_text(UsageStats(requests=3, cost_usd=1.5, unpriced_requests=2))
+    assert cost_text(UsageStats(requests=2, unpriced_requests=2)).startswith("hesaplanamadı")
+    assert "- Tahmini maliyet: 0.00 USD" in render_summary_markdown(make_outcome("r", [make_result("credit_risk")]))
+
+
+def test_writer_discards_only_empty_runs(tmp_path: Path) -> None:
+    writer = ReportWriter(tmp_path / "reports")
+    outcome = make_outcome("20260101-000000-aaaaaa", [])
+    run_dir = writer.start(outcome)
+    writer.discard(outcome)
+    assert not run_dir.exists() and outcome.output_dir is None
+
+    writer.start(outcome)
+    writer.write_agent(outcome, make_result("sales_performance"))
+    writer.discard(outcome)
+    assert (run_dir / "agents" / "sales_performance.md").is_file()
+    assert list_runs(tmp_path / "reports") == []  # run.json olmadan arşivde görünmez
 
 
 def test_writer_creates_archive(tmp_path: Path) -> None:

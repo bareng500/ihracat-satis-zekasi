@@ -21,14 +21,27 @@ from typing import Any, ClassVar
 import jsonschema
 
 from export_intel.config import Settings
-from export_intel.llm import MAX_OUTPUT_TOKENS, ClaudeClient, echo_content, refusal_details, text_of, tool_uses
+from export_intel.llm import (
+    DISCARD_STOP_REASONS,
+    MAX_DISCARDED_RESPONSES,
+    MAX_OUTPUT_TOKENS,
+    ClaudeClient,
+    LLMSetupError,
+    echo_content,
+    refusal_details,
+    structured_text,
+    tool_uses,
+)
 from export_intel.mcp_client.manager import MCPConnectionManager
+from export_intel.pricing import PriceBook, RunBudget
 from export_intel.schemas import (
     AGENT_REPORT_SCHEMA,
     AgentReport,
     AgentResult,
+    AgentStatus,
     AnalysisParams,
     ToolCallRecord,
+    UsageStats,
     utcnow,
 )
 
@@ -61,6 +74,12 @@ class AgentRequest:
     question: str | None = None
     upstream: dict[str, AgentResult] = field(default_factory=dict)
     run_id: str | None = None
+    #: Çalıştırmadaki tüm ajanların paylaştığı harcama sayacı.
+    budget: RunBudget = field(default_factory=RunBudget)
+    #: Ajanın kullanımı buraya yazılır; ajan yarıda kesilse bile çağıran harcamayı görebilir.
+    usage: UsageStats = field(default_factory=UsageStats)
+    #: True ise harcama sınırı dolmuş olsa da ajan araç kullanmadan tek istekle raporunu yazar (sentez ajanı).
+    essential: bool = False
 
 
 SYSTEM_PROMPT_TEMPLATE = """Sen {company_name} şirketinin yapay zekâ destekli analiz ekibinde görevli "{display_name}" ajanısın.
@@ -106,6 +125,9 @@ FINALIZE_MESSAGE = (
     "Araç kullanım bütçen doldu. Yeni araç çağırma; şu ana kadar topladığın verilerle analizini tamamla ve "
     "nihai raporu istenen JSON şemasında ver. Tamamlanamayan kısımları `data_gaps` alanında belirt."
 )
+
+#: Araç bütçesi dolduktan sonra nihai rapor için yapılabilecek en fazla istek.
+FINAL_ATTEMPTS = 3
 
 
 def validate_arguments(arguments: Any, schema: dict[str, Any] | None) -> str | None:
@@ -206,24 +228,35 @@ class BaseAgent:
             display_name=self.spec.display_name,
             task=request.task or self.spec.default_task,
             model=model,
+            usage=request.usage,
             started_at=utcnow(),
         )
+        prices = PriceBook(self.settings.llm.prices)
         tools = self.mcp.tools_for(self.spec.mcp_servers)
         system = self.system_prompt()
         messages: list[dict[str, Any]] = [{"role": "user", "content": self.build_user_message(request)}]
         max_tokens = self.settings.llm.max_tokens
-        finalizing = False
+        discarded = 0
+        final_status: AgentStatus | None = None  # doluysa yeni araç çağrılmaz, ajan raporunu yazar
 
         logger.info("[%s] başladı (model=%s, efor=%s, araç=%d)", self.name, model, effort, len(tools))
         try:
             while True:
-                if result.iterations >= max_iterations + 3:
+                if result.iterations >= max_iterations + FINAL_ATTEMPTS:
                     result.status = "failed"
                     result.error = "Yineleme sınırı aşıldı."
                     break
-                if result.iterations >= max_iterations and not finalizing:
-                    finalizing = True
-                    messages.append({"role": "user", "content": FINALIZE_MESSAGE})
+                if final_status is None:
+                    if request.budget.exceeded:
+                        if result.iterations == 0 and not request.essential:
+                            result.status = "budget_exceeded"
+                            result.error = f"{request.budget.describe()}; ajan çalıştırılmadı."
+                            break
+                        final_status = "budget_exceeded"
+                    elif result.iterations >= max_iterations:
+                        final_status = "max_iterations"
+                    if final_status is not None:
+                        messages.append({"role": "user", "content": FINALIZE_MESSAGE})
 
                 response = await self.llm.create(
                     model=model,
@@ -233,10 +266,10 @@ class BaseAgent:
                     effort=effort,
                     output_schema=AGENT_REPORT_SCHEMA,
                     max_tokens=max_tokens,
-                    tool_choice={"type": "none"} if finalizing and tools else None,
+                    tool_choice={"type": "none"} if final_status and tools else None,
                 )
                 result.iterations += 1
-                result.usage.add(getattr(response, "usage", None))
+                request.budget.add(result.usage.add(getattr(response, "usage", None), model=model, prices=prices))
 
                 if response.stop_reason == "refusal":
                     result.status = "refused"
@@ -254,22 +287,43 @@ class BaseAgent:
                     logger.warning("[%s] çıktı sınırına ulaşıldı; max_tokens=%d ile yeniden deneniyor", self.name, max_tokens)
                     continue
 
+                if response.stop_reason in DISCARD_STOP_REASONS:
+                    discarded += 1
+                    if discarded > MAX_DISCARDED_RESPONSES:
+                        result.status = "failed"
+                        result.error = f"Model {discarded} denemede kullanılabilir yanıt üretemedi ({response.stop_reason})."
+                        break
+                    logger.warning("[%s] yanıt atıldı (%s); istek yeniden gönderiliyor", self.name, response.stop_reason)
+                    continue
+
+                if response.stop_reason == "model_context_window_exceeded":
+                    result.status = "failed"
+                    result.error = (
+                        "Toplanan veri modelin bağlam penceresine sığmadı. Dönemi veya filtreleri daraltın ya da "
+                        "agent_defaults.max_tool_result_chars değerini düşürün."
+                    )
+                    break
+
                 content = echo_content(response.content)
                 messages.append({"role": "assistant", "content": content})
 
                 if response.stop_reason == "pause_turn":
                     continue
 
-                calls = tool_uses(content)
-                if calls and not finalizing:
+                # Araçlar yalnızca model turunu araç çağrısıyla bitirdiyse çalıştırılır; diğer durma nedenlerinde
+                # çağrının girdisi eksik olabilir.
+                calls = tool_uses(content) if response.stop_reason == "tool_use" else []
+                if calls and final_status is None:
                     tool_results = await asyncio.gather(*(self._run_tool(call, result) for call in calls))
                     messages.append({"role": "user", "content": list(tool_results)})
                     continue
 
-                self._finalize(result, text_of(content))
-                if finalizing and result.status == "completed":
-                    result.status = "max_iterations"
+                self._finalize(result, structured_text(content))
+                if final_status is not None and result.status == "completed":
+                    result.status = final_status
                 break
+        except LLMSetupError:
+            raise  # kimlik, bakiye veya model sorunu bütün ajanları etkiler; çalıştırmayı orkestratör durdurur
         except Exception as exc:  # noqa: BLE001 - ajan hatası tüm iş akışını durdurmamalı
             logger.exception("[%s] hata", self.name)
             result.status = "failed"

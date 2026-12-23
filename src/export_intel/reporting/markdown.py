@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from export_intel.schemas import AgentReport, AgentResult, RunOutcome
+from export_intel.pricing import format_usd
+from export_intel.schemas import AgentReport, AgentResult, RunOutcome, UsageStats
 
 LEVEL_LABELS = {"high": "Yüksek", "medium": "Orta", "low": "Düşük"}
 STATUS_LABELS = {
@@ -10,6 +11,7 @@ STATUS_LABELS = {
     "completed": "Tamamlandı",
     "unstructured": "Yapılandırılmamış yanıt",
     "max_iterations": "Araç bütçesi doldu",
+    "budget_exceeded": "Harcama sınırı doldu",
     "refused": "Reddedildi",
     "failed": "Başarısız",
 }
@@ -38,6 +40,16 @@ def level(value: str) -> str:
 
 def status(value: str) -> str:
     return STATUS_LABELS.get(value, value)
+
+
+def cost_text(usage: UsageStats) -> str:
+    """Tahmini maliyet; fiyatı bilinmeyen modeller varsa bunu belirtir."""
+    if usage.unpriced_requests == 0:
+        return format_usd(usage.cost_usd)
+    missing = f"{usage.unpriced_requests} isteğin fiyatı bilinmiyor"
+    if usage.unpriced_requests >= usage.requests:
+        return f"hesaplanamadı ({missing}; llm.prices ile tanımlayın)"
+    return f"{format_usd(usage.cost_usd)} + {missing} (llm.prices ile tanımlayın)"
 
 
 def _table(headers: list[str], rows: list[list[object]]) -> str:
@@ -143,6 +155,10 @@ def render_summary_markdown(outcome: RunOutcome) -> str:
         parts.append(f"> **Soru:** {outcome.question}")
     if outcome.plan and outcome.plan.reasoning:
         parts.append(f"**Plan gerekçesi:** {outcome.plan.reasoning}")
+    if outcome.interrupted:
+        parts.append(f"> **Bu çalıştırma yarıda kaldı:** {outcome.interrupted}")
+    if outcome.warnings:
+        parts.append("\n".join(f"> **Uyarı:** {warning}  " for warning in outcome.warnings))
 
     final = outcome.final_result()
     if final is not None and final.report is not None:
@@ -169,8 +185,8 @@ def render_summary_markdown(outcome: RunOutcome) -> str:
         )
     )
 
-    if final is None or final is not outcome.synthesis:
-        # Sentez yoksa her ajanın yönetici özetini listele.
+    if final is None or final is not outcome.synthesis or final.report is None:
+        # Sentez yoksa veya üretilemediyse her ajanın yönetici özetini listele.
         summaries = [
             f"### {result.display_name}\n\n{result.report.executive_summary.strip()}"
             for result in outcome.results.values()
@@ -190,6 +206,7 @@ def render_summary_markdown(outcome: RunOutcome) -> str:
         f"- İstek sayısı: {usage.requests}\n"
         f"- Girdi token: {usage.input_tokens:,} (önbellekten okunan: {usage.cache_read_input_tokens:,}, "
         f"önbelleğe yazılan: {usage.cache_creation_input_tokens:,})\n"
-        f"- Çıktı token: {usage.output_tokens:,}"
+        f"- Çıktı token: {usage.output_tokens:,}\n"
+        f"- Tahmini maliyet: {cost_text(usage)}"
     )
     return "\n\n".join(parts) + "\n"

@@ -12,7 +12,8 @@ from conftest import FakeMCP, ScriptedLLM, report_json, text_message, tool_messa
 
 from export_intel.agents.base import FINALIZE_MESSAGE, AgentRequest, AgentSpec, BaseAgent, validate_arguments
 from export_intel.config import AgentOverride, LLMSettings, Settings
-from export_intel.llm import MAX_OUTPUT_TOKENS
+from export_intel.llm import MAX_DISCARDED_RESPONSES, MAX_OUTPUT_TOKENS, LLMSetupError
+from export_intel.pricing import RunBudget
 from export_intel.schemas import AGENT_REPORT_SCHEMA, AnalysisParams
 
 PARAMS = AnalysisParams(start_date=date(2026, 1, 1), end_date=date(2026, 6, 30))
@@ -167,6 +168,77 @@ def test_max_tokens_at_ceiling_fails() -> None:
     result = run(agent)
     assert result.status == "failed"
     assert "azami çıktı" in result.error
+
+
+@pytest.mark.parametrize("reason", ["schema_enforcement_failed", "server_timeout"])
+def test_unusable_response_is_discarded_and_resent(reason: str) -> None:
+    broken = message(reason, SimpleNamespace(type="tool_use", id="x", name="erp__get_sales_summary", input={}))
+    agent, llm, mcp = make_agent([broken, text_message(report_json())])
+    result = run(agent)
+    assert result.status == "completed"
+    assert mcp.calls == []  # eksik olabilecek araç çağrısı çalıştırılmaz
+    assert llm.calls[0]["messages"] == llm.calls[1]["messages"]
+
+    agent, llm, _ = make_agent([broken] * (MAX_DISCARDED_RESPONSES + 1))
+    result = run(agent)
+    assert result.status == "failed"
+    assert reason in result.error
+    assert len(llm.calls) == MAX_DISCARDED_RESPONSES + 1
+
+
+def test_tools_run_only_when_the_turn_ends_with_a_tool_call() -> None:
+    call = SimpleNamespace(type="tool_use", id="x", name="erp__get_sales_summary", input={})
+    agent, _, mcp = make_agent([message("end_turn", call, text_block(report_json("Bitti")))])
+    result = run(agent)
+    assert mcp.calls == []
+    assert result.status == "completed" and result.report.title == "Bitti"
+
+
+def test_full_context_window_explains_what_to_do() -> None:
+    agent, _, _ = make_agent([message("model_context_window_exceeded", text_block("yarım"))])
+    result = run(agent)
+    assert result.status == "failed" and result.report is None
+    assert "max_tool_result_chars" in result.error
+
+
+def test_report_after_a_progress_note_is_parsed() -> None:
+    agent, _, _ = make_agent([message("end_turn", text_block("Özetliyorum."), text_block(report_json("Rapor")))])
+    result = run(agent)
+    assert result.status == "completed" and result.report.title == "Rapor"
+
+
+def test_setup_error_is_not_swallowed() -> None:
+    agent, _, _ = make_agent([LLMSetupError("bakiye yetersiz")])
+    with pytest.raises(LLMSetupError, match="bakiye"):
+        run(agent)
+
+
+def test_budget_makes_the_agent_finish_with_the_data_it_has() -> None:
+    # Her sahte istek 100 girdi + 20 çıktı token: Opus 5.5 fiyatıyla 0.0008 USD.
+    budget = RunBudget(0.0005)
+    agent, llm, _ = make_agent(
+        [tool_message(("finance__get_product_margins", {})), text_message(report_json("Eldeki veriyle"))]
+    )
+    result = run(agent, budget=budget)
+    assert result.status == "budget_exceeded"
+    assert result.report.title == "Eldeki veriyle"
+    assert llm.calls[1]["tool_choice"] == {"type": "none"}
+    assert llm.calls[1]["messages"][-1] == {"role": "user", "content": FINALIZE_MESSAGE}
+    assert budget.spent_usd == pytest.approx(0.0016) == result.usage.cost_usd
+
+
+def test_agent_does_not_start_after_the_budget_is_spent() -> None:
+    agent, llm, _ = make_agent([])
+    result = run(agent, budget=RunBudget(1, spent_usd=1))
+    assert result.status == "budget_exceeded" and result.report is None
+    assert "ajan çalıştırılmadı" in result.error
+    assert llm.calls == []
+
+    # Sentez ajanı, tamamlanan raporlar boşa gitmesin diye araçsız tek istekle yine çalışır.
+    agent, llm, _ = make_agent([text_message(report_json("Sentez"))])
+    result = run(agent, budget=RunBudget(1, spent_usd=1), essential=True)
+    assert result.status == "budget_exceeded" and result.report.title == "Sentez"
+    assert llm.calls[0]["tool_choice"] == {"type": "none"}
 
 
 def test_refusal() -> None:

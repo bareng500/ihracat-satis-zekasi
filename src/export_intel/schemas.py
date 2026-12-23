@@ -8,8 +8,12 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from export_intel.pricing import PriceBook
+
 Level = Literal["high", "medium", "low"]
-AgentStatus = Literal["pending", "completed", "unstructured", "max_iterations", "refused", "failed"]
+AgentStatus = Literal[
+    "pending", "completed", "unstructured", "max_iterations", "budget_exceeded", "refused", "failed"
+]
 
 
 def utcnow() -> datetime:
@@ -190,16 +194,39 @@ class UsageStats(BaseModel):
     output_tokens: int = 0
     cache_read_input_tokens: int = 0
     cache_creation_input_tokens: int = 0
+    #: Tahmini maliyet (USD); fiyatı bilinmeyen modellerin istekleri dahil değildir.
+    cost_usd: float = 0.0
+    unpriced_requests: int = 0
 
-    def add(self, usage: Any) -> None:
-        """Anthropic SDK `usage` nesnesini toplama ekler."""
+    def add(self, usage: Any, *, model: str | None = None, prices: PriceBook | None = None) -> float:
+        """Anthropic SDK `usage` nesnesini toplama ekler ve bu isteğin tahmini maliyetini (USD) döndürür.
+
+        Sunucu tarafında yedek modele geçildiyse üst düzey alanlar yalnızca son denemeyi kapsar; her denemenin token
+        sayısı ve modeli ``usage.iterations`` içindedir. ``model``, isteğin gönderildiği modeldir.
+        """
         if usage is None:
-            return
+            return 0.0
+        prices = prices or PriceBook()
         self.requests += 1
-        self.input_tokens += int(getattr(usage, "input_tokens", 0) or 0)
-        self.output_tokens += int(getattr(usage, "output_tokens", 0) or 0)
-        self.cache_read_input_tokens += int(getattr(usage, "cache_read_input_tokens", 0) or 0)
-        self.cache_creation_input_tokens += int(getattr(usage, "cache_creation_input_tokens", 0) or 0)
+        attempts = list(getattr(usage, "iterations", None) or [])
+        if not any(getattr(attempt, "type", None) == "fallback_message" for attempt in attempts):
+            attempts = [usage]
+        cost, priced = 0.0, True
+        for attempt in attempts:
+            self.input_tokens += int(getattr(attempt, "input_tokens", 0) or 0)
+            self.output_tokens += int(getattr(attempt, "output_tokens", 0) or 0)
+            self.cache_read_input_tokens += int(getattr(attempt, "cache_read_input_tokens", 0) or 0)
+            self.cache_creation_input_tokens += int(getattr(attempt, "cache_creation_input_tokens", 0) or 0)
+            amount = prices.cost(attempt, getattr(attempt, "model", None) or model)
+            if amount is None:
+                amount = prices.cost(attempt, model)  # listede olmayan yedek model: istenen modelin fiyatı
+            if amount is None:
+                priced = False
+            else:
+                cost += amount
+        self.cost_usd += cost
+        self.unpriced_requests += 0 if priced else 1
+        return cost
 
     def merge(self, other: UsageStats) -> None:
         self.requests += other.requests
@@ -207,6 +234,8 @@ class UsageStats(BaseModel):
         self.output_tokens += other.output_tokens
         self.cache_read_input_tokens += other.cache_read_input_tokens
         self.cache_creation_input_tokens += other.cache_creation_input_tokens
+        self.cost_usd += other.cost_usd
+        self.unpriced_requests += other.unpriced_requests
 
 
 class AgentResult(BaseModel):
@@ -248,6 +277,10 @@ class RunOutcome(BaseModel):
     planner_usage: UsageStats = Field(default_factory=UsageStats)
     connected_servers: list[str] = Field(default_factory=list)
     failed_servers: dict[str, str] = Field(default_factory=dict)
+    #: Sonuçları okurken bilinmesi gerekenler (yarıda kalma, harcama sınırı, atlanan sentez).
+    warnings: list[str] = Field(default_factory=list)
+    #: Çalıştırma tamamlanamadan durduysa nedeni.
+    interrupted: str | None = None
     output_dir: str | None = None
     started_at: datetime = Field(default_factory=utcnow)
     finished_at: datetime | None = None
@@ -264,6 +297,10 @@ class RunOutcome(BaseModel):
         for result in self.all_results():
             total.merge(result.usage)
         return total
+
+    @property
+    def has_reports(self) -> bool:
+        return any(result.has_report for result in self.all_results())
 
     def final_result(self) -> AgentResult | None:
         """Kullanıcıya gösterilecek ana sonuç: sentez varsa o, yoksa tek ajanın sonucu."""

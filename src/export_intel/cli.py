@@ -32,6 +32,8 @@ from rich.table import Table
 
 from export_intel import __version__
 from export_intel.config import AppConfig, load_config
+from export_intel.llm import LLMCredentialsError, LLMError
+from export_intel.pricing import BudgetError
 from export_intel.schemas import AgentResult, AnalysisParams, RunOutcome
 from export_intel.security import redact_url
 
@@ -48,6 +50,7 @@ STATUS_STYLES = {
     "completed": "green",
     "unstructured": "yellow",
     "max_iterations": "yellow",
+    "budget_exceeded": "yellow",
     "refused": "red",
     "failed": "red",
     "pending": "dim",
@@ -85,8 +88,20 @@ ParamOption = Annotated[
         help="Ajanlara ek parametre: anahtar=değer. Değer JSON olarak yorumlanır (ör. horizon_months=12). Tekrarlanabilir.",
     ),
 ]
+MaxCostOption = Annotated[
+    Optional[float],
+    typer.Option(
+        "--max-cost",
+        help="Bu çalıştırma için tahmini harcama sınırı (USD); settings.yaml'daki orchestrator.max_cost_usd yerine geçer.",
+    ),
+]
 VerboseOption = Annotated[bool, typer.Option("--verbose", "-v", help="Ayrıntılı günlük çıktısı.")]
 
+
+CREDENTIALS_HINT = (
+    "`ant auth login` ile oturum açın veya ANTHROPIC_API_KEY değişkenini tanımlayın "
+    "(kurulum: README → Kurulum)."
+)
 
 # ---------------------------------------------------------------------------
 # Yardımcılar
@@ -151,6 +166,14 @@ def _parse_extra(items: Optional[List[str]]) -> dict:
     return extra
 
 
+def _limit_cost(config: AppConfig, max_cost: Optional[float]) -> None:
+    if max_cost is None:
+        return
+    if not max_cost > 0:
+        raise typer.BadParameter("Harcama sınırı sıfırdan büyük olmalıdır.", param_hint="--max-cost")
+    config.settings.orchestrator.max_cost_usd = max_cost
+
+
 def _build_params(
     config: AppConfig,
     start: Optional[str],
@@ -178,33 +201,57 @@ def _build_params(
 
 def _execute(config: AppConfig, runner: Callable[[Any], Awaitable[RunOutcome]]) -> RunOutcome:
     """Orkestratörü açar, ``runner(orchestrator)`` çağrısını yürütür ve hataları kullanıcıya uygun biçimde raporlar."""
-    from export_intel.orchestrator import Orchestrator, PlanningError
+    from export_intel.mcp_client.manager import MCPConnectionError
+    from export_intel.orchestrator import Orchestrator, PlanningError, PreflightError
+
+    created: list[Any] = []
 
     async def main() -> RunOutcome:
         async with Orchestrator(config) as orchestrator:
+            created.append(orchestrator)
             return await runner(orchestrator)
+
+    def fail(message: str, code: int = 1) -> typer.Exit:
+        console.print(message)
+        partial = getattr(created[0], "partial_outcome", None) if created else None
+        if partial is not None:
+            count = sum(1 for result in partial.all_results() if result.has_report)
+            console.print(
+                f"Tamamlanan {count} ajanın raporu kaydedildi: [bold]{escape(str(partial.output_dir))}[/bold]\n"
+                f"O ana kadarki kullanım: {_usage_text(partial)}"
+            )
+        return typer.Exit(code)
 
     try:
         with console.status("[bold]Ajanlar çalışıyor...[/bold]", spinner="dots"):
             return asyncio.run(main())
     except KeyError as exc:
-        console.print(f"[red]{escape(str(exc.args[0] if exc.args else exc))}[/red]")
-        raise typer.Exit(2) from exc
+        raise fail(f"[red]{escape(str(exc.args[0] if exc.args else exc))}[/red]", 2) from exc
+    except (PreflightError, BudgetError) as exc:
+        raise fail(f"[red]Çalıştırma başlatılmadı:[/red] {escape(str(exc))}", 2) from exc
     except PlanningError as exc:
-        console.print(f"[red]Plan oluşturulamadı:[/red] {escape(str(exc))}")
-        raise typer.Exit(1) from exc
-    except anthropic.AuthenticationError as exc:
-        console.print(
-            "[red]Claude API kimlik doğrulaması başarısız.[/red] `ant auth login` ile oturum açın "
-            "veya ANTHROPIC_API_KEY değişkenini tanımlayın."
-        )
-        raise typer.Exit(1) from exc
-    except anthropic.APIError as exc:
-        console.print(f"[red]Claude API hatası:[/red] {escape(str(exc))}")
-        raise typer.Exit(1) from exc
-    except KeyboardInterrupt as exc:
-        console.print("[yellow]İptal edildi.[/yellow]")
-        raise typer.Exit(130) from exc
+        raise fail(f"[red]Plan oluşturulamadı:[/red] {escape(str(exc))}") from exc
+    except LLMCredentialsError as exc:
+        raise fail(f"[red]{escape(str(exc))}[/red]\n{CREDENTIALS_HINT}") from exc
+    except (LLMError, anthropic.AnthropicError) as exc:
+        raise fail(f"[red]Claude API hatası:[/red] {escape(str(exc))}") from exc
+    except MCPConnectionError as exc:
+        raise fail(f"[red]Veri sunucularına bağlanılamadı:[/red] {escape(str(exc))}") from exc
+    except OSError as exc:
+        raise fail(f"[red]Dosya hatası:[/red] {escape(str(exc))}") from exc
+    except (KeyboardInterrupt, asyncio.CancelledError) as exc:
+        raise fail("[yellow]İptal edildi.[/yellow]", 130) from exc
+
+
+def _usage_text(outcome: RunOutcome) -> str:
+    from export_intel.reporting.markdown import cost_text
+
+    usage = outcome.total_usage()
+    return (
+        f"İstek: {usage.requests} · Girdi token: {usage.input_tokens:,} "
+        f"(önbellek: {usage.cache_read_input_tokens:,}) · Çıktı token: {usage.output_tokens:,} · "
+        f"Tahmini maliyet: {escape(cost_text(usage))}"
+    )
 
 
 def _duration(result: AgentResult) -> str:
@@ -236,6 +283,10 @@ def _print_outcome(outcome: RunOutcome) -> None:
         )
     console.print(table)
 
+    if outcome.interrupted:
+        console.print(f"[red]Çalıştırma yarıda kaldı:[/red] {escape(outcome.interrupted)}")
+    for warning in outcome.warnings:
+        console.print(f"[yellow]Uyarı:[/yellow] {escape(warning)}")
     for name, reason in sorted(outcome.failed_servers.items()):
         console.print(f"[yellow]Uyarı:[/yellow] '{escape(name)}' MCP sunucusuna bağlanılamadı: {escape(reason)}")
     for result in outcome.all_results():
@@ -252,16 +303,12 @@ def _print_outcome(outcome: RunOutcome) -> None:
                 console.rule(escape(result.display_name))
                 console.print(Markdown(result.report.executive_summary))
 
-    usage = outcome.total_usage()
     console.rule()
-    console.print(
-        f"İstek: {usage.requests} · Girdi token: {usage.input_tokens:,} "
-        f"(önbellek: {usage.cache_read_input_tokens:,}) · Çıktı token: {usage.output_tokens:,}"
-    )
+    console.print(_usage_text(outcome))
     console.print(f"Raporlar: [bold]{escape(str(outcome.output_dir))}[/bold]")
 
-    results = outcome.all_results()
-    if results and all(result.report is None for result in results):
+    # Beklenen ana sonuç (sentez veya tek ajanın raporu) yoksa betikler bunu çıkış kodundan anlayabilmeli.
+    if outcome.interrupted or not outcome.has_reports or (final is not None and final.report is None):
         raise typer.Exit(1)
 
 
@@ -414,10 +461,12 @@ def run_agent(
     config_dir: ConfigDirOption = Path("config"),
     data_dir: DataDirOption = None,
     reports_dir: ReportsDirOption = None,
+    max_cost: MaxCostOption = None,
     verbose: VerboseOption = False,
 ) -> None:
     """Tek bir uzman ajanı çalıştırır."""
     config = _load(config_dir, data_dir, reports_dir, verbose)
+    _limit_cost(config, max_cost)
     params = _build_params(config, start, end, country, category, customer, param)
     outcome = _execute(config, lambda orchestrator: orchestrator.run_agent(agent, params, task=task, question=question))
     _print_outcome(outcome)
@@ -435,10 +484,12 @@ def run_workflow(
     config_dir: ConfigDirOption = Path("config"),
     data_dir: DataDirOption = None,
     reports_dir: ReportsDirOption = None,
+    max_cost: MaxCostOption = None,
     verbose: VerboseOption = False,
 ) -> None:
     """Hazır bir iş akışını (birden fazla ajan + sentez) çalıştırır."""
     config = _load(config_dir, data_dir, reports_dir, verbose)
+    _limit_cost(config, max_cost)
     params = _build_params(config, start, end, country, category, customer, param)
     outcome = _execute(config, lambda orchestrator: orchestrator.run_workflow(name, params))
     _print_outcome(outcome)
@@ -456,10 +507,12 @@ def ask(
     config_dir: ConfigDirOption = Path("config"),
     data_dir: DataDirOption = None,
     reports_dir: ReportsDirOption = None,
+    max_cost: MaxCostOption = None,
     verbose: VerboseOption = False,
 ) -> None:
     """Bir soruyu yanıtlar: orkestratör uygun ajanları seçer, çalıştırır ve sonuçları sentezler."""
     config = _load(config_dir, data_dir, reports_dir, verbose)
+    _limit_cost(config, max_cost)
     params = _build_params(config, start, end, country, category, customer, param)
     outcome = _execute(config, lambda orchestrator: orchestrator.ask(question, params))
     if outcome.plan is not None and outcome.plan.reasoning:
@@ -841,7 +894,7 @@ def list_archived_reports(
             escape(str(manifest.get("workflow") or manifest.get("kind") or "-")),
             escape(str(manifest.get("title") or "-")),
             escape(f"{params.get('start_date', '?')} → {params.get('end_date', '?')}"),
-            f"{counts.get('completed', 0)} / {sum(counts.values())}",
+            f"{counts.get('completed', 0)} / {sum(counts.values())}" + (" (yarıda)" if manifest.get("interrupted") else ""),
         )
     console.print(table)
     console.print("[dim]Bir çalıştırmanın özeti için: export-intel reports <çalıştırma>[/dim]")

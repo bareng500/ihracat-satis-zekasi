@@ -6,6 +6,9 @@ sonuçları sentezler ve raporları diske yazar.
 - ``run_agent``    → tek bir uzman ajan
 - ``run_workflow`` → ``workflows.yaml`` içindeki hazır bir iş akışı (+ sentez)
 - ``ask``          → serbest metin soru; planlayıcı uygun ajanları seçer (+ gerekirse sentez)
+
+Biten her ajanın raporu hemen diske yazılır. Çalıştırma yarıda kalırsa (Ctrl+C, bakiye bitmesi, beklenmeyen hata)
+tamamlanan raporlar arşivde "yarıda kaldı" notuyla kalır.
 """
 
 from __future__ import annotations
@@ -13,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -20,12 +24,14 @@ from pathlib import Path
 from export_intel.agents.base import AgentRequest
 from export_intel.agents.registry import AgentRegistry
 from export_intel.config import AppConfig, load_config
-from export_intel.llm import ClaudeClient
-from export_intel.mcp_client.manager import MCPConnectionManager
-from export_intel.orchestrator.planner import Planner
+from export_intel.llm import ClaudeClient, LLMSetupError
+from export_intel.mcp_client.manager import MCPConnectionError, MCPConnectionManager
+from export_intel.orchestrator.planner import SYNTHESIS_CATEGORY, Planner
+from export_intel.orchestrator.preflight import PreflightError, check_data
 from export_intel.orchestrator.scheduling import execution_order, in_run_dependencies
+from export_intel.pricing import BudgetError, PriceBook, RunBudget
 from export_intel.reporting.writer import ReportWriter
-from export_intel.schemas import AgentResult, AnalysisParams, RunOutcome, utcnow
+from export_intel.schemas import AgentResult, AnalysisParams, RunOutcome, UsageStats, utcnow
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +51,15 @@ def new_run_id() -> str:
     now = datetime.now()
     stamp = f"{now.year:04d}{now.month:02d}{now.day:02d}-{now.hour:02d}{now.minute:02d}{now.second:02d}"
     return f"{stamp}-{uuid.uuid4().hex[:6]}"
+
+
+def _stop_reason(exc: BaseException) -> str:
+    """Çalıştırmayı durduran hatanın kullanıcıya gösterilecek açıklaması."""
+    if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt)):
+        return "Çalıştırma iptal edildi."
+    if isinstance(exc, LLMSetupError):
+        return str(exc)
+    return f"{type(exc).__name__}: {exc}"
 
 
 class Orchestrator:
@@ -71,6 +86,8 @@ class Orchestrator:
         self.llm = llm or ClaudeClient(config.settings.llm)
         self.planner = Planner(self.llm, self.registry, self.settings)
         self.writer = ReportWriter(self.settings.reports_dir)
+        #: Hatayla veya Ctrl+C ile yarıda kalan son çalıştırmanın kaydedilen sonucu (rapor yoksa None).
+        self.partial_outcome: RunOutcome | None = None
 
     @classmethod
     def from_config(
@@ -107,6 +124,22 @@ class Orchestrator:
         if any(step.agent == candidate for step in steps):
             return None
         return candidate
+
+    def _budget(self, models: Iterable[str], spent_usd: float = 0.0) -> RunBudget:
+        """Çalıştırmanın harcama sayacı. Sınır varsa kullanılacak bütün modellerin fiyatı bilinmelidir."""
+        limit = self.settings.orchestrator.max_cost_usd
+        if limit is not None:
+            prices = PriceBook(self.settings.llm.prices)
+            unknown = sorted({model for model in models if prices.price(model) is None})
+            if unknown:
+                raise BudgetError(
+                    f"Harcama sınırı uygulanamıyor; fiyatı bilinmeyen model: {', '.join(unknown)}. "
+                    "Fiyatını settings.yaml içindeki llm.prices bölümüne ekleyin."
+                )
+        return RunBudget(limit, spent_usd)
+
+    def _model(self, agent: str) -> str:
+        return self.settings.agent_override(agent).model or self.settings.llm.default_model
 
     def required_servers(self, agents: list[str]) -> list[str]:
         servers: set[str] = set()
@@ -162,6 +195,8 @@ class Orchestrator:
     async def ask(self, question: str, params: AnalysisParams | None = None) -> RunOutcome:
         """Serbest metin bir soruyu planlayıcı aracılığıyla uygun ajanlara yönlendirir."""
         params = params or self.default_params()
+        # Harcama sınırı uygulanamıyorsa bu, ücretli planlayıcı isteğinden önce anlaşılsın.
+        self._budget([self.settings.orchestrator_model, *map(self._model, self.registry.names())])
         plan, planner_usage = await self.planner.plan(question, params)
 
         steps = [Step(step.agent, step.task) for step in plan.steps]
@@ -187,11 +222,21 @@ class Orchestrator:
     # ------------------------------------------------------------------ yürütme
 
     async def _execute(self, outcome: RunOutcome, steps: list[Step], *, synthesizer: str | None) -> RunOutcome:
-        names = [step.agent for step in steps]
-        for name in names:
-            self.registry.spec(name)  # bilinmeyen ajan adlarını bağlantı kurmadan önce yakala
+        tasks: dict[str, str | None] = {}
+        for step in steps:
+            self.registry.spec(step.agent)  # bilinmeyen ajan adlarını bağlantı kurmadan önce yakala
+            tasks.setdefault(step.agent, step.task)
+        if not tasks:
+            raise PreflightError("Çalıştırılacak etkin ajan yok; settings.yaml içindeki agents ayarlarını denetleyin.")
 
-        all_agents = names + ([synthesizer] if synthesizer else [])
+        all_agents = [*tasks, synthesizer] if synthesizer else list(tasks)
+        budget = self._budget(map(self._model, all_agents), outcome.planner_usage.cost_usd)
+        # Yalnızca arşivdeki raporları birleştiren sentez ajanı güncel satış verisi olmadan da çalışabilir.
+        analysts = [name for name in tasks if self.registry.spec(name).category != SYNTHESIS_CATEGORY]
+        outcome.warnings += check_data(
+            self.settings.data_dir, self.config.mcp_servers, self.required_servers(analysts), outcome.params
+        )
+
         servers = self.required_servers(all_agents)
         logger.info(
             "Çalıştırma %s | ajanlar: %s | MCP sunucuları: %s",
@@ -200,47 +245,60 @@ class Orchestrator:
             ", ".join(servers),
         )
 
-        async with MCPConnectionManager(
-            self.config.mcp_servers,
-            data_dir=self.settings.data_dir,
-            reports_dir=self.settings.reports_dir,
-            max_result_chars=self.settings.agent_defaults.max_tool_result_chars,
-            privacy_args=self.settings.privacy.server_args(),
-        ) as mcp:
-            await mcp.connect(servers)
-            outcome.connected_servers = mcp.connected_servers
-            outcome.failed_servers = mcp.failed_servers
+        self.partial_outcome = None
+        self.writer.start(outcome)
+        saved = False
+        try:
+            async with MCPConnectionManager(
+                self.config.mcp_servers,
+                data_dir=self.settings.data_dir,
+                reports_dir=self.settings.reports_dir,
+                max_result_chars=self.settings.agent_defaults.max_tool_result_chars,
+                privacy_args=self.settings.privacy.server_args(),
+            ) as mcp:
+                await mcp.connect(servers)
+                outcome.connected_servers = mcp.connected_servers
+                outcome.failed_servers = mcp.failed_servers
+                if servers and not mcp.connected_servers:
+                    raise MCPConnectionError(
+                        "Hiçbir MCP sunucusuna bağlanılamadı: "
+                        + "; ".join(f"{name} ({reason})" for name, reason in sorted(mcp.failed_servers.items()))
+                    )
 
-            outcome.results = await self._run_steps(steps, outcome, mcp)
+                await self._run_steps(tasks, outcome, mcp, budget)
+                if synthesizer:
+                    outcome.synthesis = await self._synthesize(synthesizer, outcome, mcp, budget)
+                if any(result.status == "budget_exceeded" for result in outcome.all_results()):
+                    outcome.warnings.append(f"{budget.describe()}; bazı analizler eksik kalmış olabilir.")
 
-            if synthesizer:
-                outcome.synthesis = await self._run_one(
-                    synthesizer,
-                    AgentRequest(
-                        params=outcome.params,
-                        question=outcome.question,
-                        upstream=dict(outcome.results),
-                        run_id=outcome.run_id,
-                    ),
-                    mcp,
-                )
+                outcome.finished_at = utcnow()
+                self.writer.write(outcome)
+                saved = True
+        except BaseException as exc:
+            if saved and isinstance(exc, Exception):
+                logger.warning("MCP bağlantıları kapatılırken hata oluştu: %s", exc)
+            else:
+                if not saved:
+                    self._save_interrupted(outcome, exc)
+                raise
 
-        outcome.finished_at = utcnow()
-        output_dir = self.writer.write(outcome)
-        logger.info("Raporlar yazıldı: %s", output_dir)
+        logger.info("Raporlar yazıldı: %s", outcome.output_dir)
         return outcome
 
     async def _run_steps(
-        self, steps: list[Step], outcome: RunOutcome, mcp: MCPConnectionManager
-    ) -> dict[str, AgentResult]:
-        tasks_by_agent: dict[str, str | None] = {}
-        for step in steps:
-            tasks_by_agent.setdefault(step.agent, step.task)
+        self, tasks: dict[str, str | None], outcome: RunOutcome, mcp: MCPConnectionManager, budget: RunBudget
+    ) -> None:
+        """Ajanları bağımlılık sırasıyla çalıştırır ve sonuçları ``outcome.results`` içine yazar.
 
-        selected = list(tasks_by_agent)
+        Çalıştırmayı durduran bir hatada diğer ajanlar iptal edilir, bitenlerin sonuçları korunur ve kalanlar
+        başarısız olarak işaretlenir. Hata yalnızca Claude hesabıyla ilgiliyse ve elde rapor varsa yükseltilmez.
+        """
+        selected = list(tasks)
         dependencies = {name: self.registry.spec(name).depends_on for name in selected}
         order = execution_order(selected, dependencies)
         semaphore = asyncio.Semaphore(self.settings.orchestrator.max_parallel_agents)
+        usage = {name: UsageStats() for name in order}
+        finished: dict[str, AgentResult] = {}
         running: dict[str, asyncio.Task[AgentResult]] = {}
 
         async def run(name: str) -> AgentResult:
@@ -249,33 +307,104 @@ class Orchestrator:
             async with semaphore:
                 request = AgentRequest(
                     params=outcome.params,
-                    task=tasks_by_agent[name],
+                    task=tasks[name],
                     question=outcome.question,
                     upstream=upstream,
                     run_id=outcome.run_id,
+                    budget=budget,
+                    usage=usage[name],
                 )
-                return await self._run_one(name, request, mcp)
+                finished[name] = await self._run_one(name, request, mcp)
+            self._save_report(outcome, finished[name])
+            return finished[name]
 
         for name in order:
             running[name] = asyncio.create_task(run(name), name=f"agent:{name}")
 
-        results = await asyncio.gather(*running.values())
-        return dict(zip(running.keys(), results))
+        try:
+            await asyncio.gather(*running.values())
+        except BaseException as exc:
+            for task in running.values():
+                task.cancel()
+            await asyncio.gather(*running.values(), return_exceptions=True)
+            reason = _stop_reason(exc)
+            for name in order:
+                if name not in finished:
+                    error = f"Çalıştırma durduğu için tamamlanamadı: {reason}"
+                    finished[name] = self._failed(name, tasks[name], error, usage[name])
+            if not isinstance(exc, LLMSetupError) or not any(result.has_report for result in finished.values()):
+                raise
+            outcome.interrupted = reason
+        finally:
+            outcome.results = {name: finished[name] for name in order if name in finished}
+
+    async def _synthesize(
+        self, name: str, outcome: RunOutcome, mcp: MCPConnectionManager, budget: RunBudget
+    ) -> AgentResult:
+        """Ajan raporlarını birleştirir. Birleştirilecek rapor yoksa istek göndermeden başarısız sonuç döndürür."""
+        if outcome.interrupted:
+            return self._failed(name, None, f"Çalıştırma durduğu için sentez yapılamadı: {outcome.interrupted}")
+        if not outcome.has_reports:
+            return self._failed(name, None, "Hiçbir ajan rapor üretemediği için sentez yapılmadı.")
+        request = AgentRequest(
+            params=outcome.params,
+            question=outcome.question,
+            upstream=dict(outcome.results),
+            run_id=outcome.run_id,
+            budget=budget,
+            essential=True,
+        )
+        try:
+            return await self._run_one(name, request, mcp)
+        except LLMSetupError as exc:
+            outcome.interrupted = _stop_reason(exc)
+            return self._failed(name, None, str(exc), request.usage)
 
     async def _run_one(self, name: str, request: AgentRequest, mcp: MCPConnectionManager) -> AgentResult:
         try:
             agent = self.registry.create(name, llm=self.llm, mcp=mcp, settings=self.settings)
             return await agent.run(request)
+        except LLMSetupError:
+            raise
         except Exception as exc:  # noqa: BLE001 - bir ajanın hatası diğerlerini durdurmamalı
             logger.exception("[%s] başlatılamadı", name)
-            spec = self.registry.spec(name)
-            return AgentResult(
-                agent=name,
-                display_name=spec.display_name,
-                task=request.task or spec.default_task,
-                model=self.settings.agent_override(name).model or self.settings.llm.default_model,
-                status="failed",
-                error=f"{type(exc).__name__}: {exc}",
-                started_at=utcnow(),
-                finished_at=utcnow(),
-            )
+            return self._failed(name, request.task, f"{type(exc).__name__}: {exc}", request.usage)
+
+    def _failed(self, name: str, task: str | None, error: str, usage: UsageStats | None = None) -> AgentResult:
+        spec = self.registry.spec(name)
+        now = utcnow()
+        return AgentResult(
+            agent=name,
+            display_name=spec.display_name,
+            task=task or spec.default_task,
+            model=self._model(name),
+            status="failed",
+            error=error,
+            usage=usage or UsageStats(),
+            started_at=now,
+            finished_at=now,
+        )
+
+    # ------------------------------------------------------------------ kayıt
+
+    def _save_report(self, outcome: RunOutcome, result: AgentResult) -> None:
+        """Biten ajanın raporunu hemen yazar. Yazılamazsa çalıştırma sürer; rapor sonda yeniden yazılır."""
+        if not result.has_report:
+            return
+        try:
+            self.writer.write_agent(outcome, result)
+        except OSError as exc:
+            logger.warning("[%s] raporu yazılamadı, çalıştırma sonunda yeniden denenecek: %s", result.agent, exc)
+
+    def _save_interrupted(self, outcome: RunOutcome, exc: BaseException) -> None:
+        """Yarıda kalan çalıştırmayı arşive kaydeder; hiç rapor yoksa boş dizini kaldırır."""
+        if not outcome.has_reports:
+            self.writer.discard(outcome)
+            return
+        outcome.interrupted = _stop_reason(exc)
+        outcome.finished_at = utcnow()
+        self.partial_outcome = outcome
+        try:
+            self.writer.write(outcome)
+        except OSError as error:
+            logger.error("Yarıda kalan çalıştırmanın özeti yazılamadı: %s", error)

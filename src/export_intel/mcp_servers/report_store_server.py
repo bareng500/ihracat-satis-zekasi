@@ -25,7 +25,7 @@ MAX_KEYWORD_LENGTH = 200
 
 _AGENT_FIELDS = ("agent", "display_name", "task", "model", "status", "report", "error", "finished_at")
 _MANIFEST_FIELDS = (
-    "run_id", "kind", "title", "workflow", "question", "started_at", "finished_at", "params",
+    "run_id", "kind", "title", "workflow", "question", "started_at", "finished_at", "params", "interrupted",
 )
 
 
@@ -49,6 +49,14 @@ def _run_dir(run_id: str) -> Path:
 
 def _read_json(path: Path) -> dict:
     return json.loads(read_report_text(reports_dir(), path))
+
+
+def _run_params(run: Path) -> dict | None:
+    try:
+        params = _read_json(run / "run.json").get("params")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return params if isinstance(params, dict) else None
 
 
 def _agent_payload(path: Path) -> dict:
@@ -100,7 +108,9 @@ def get_agent_report(run_id: str, agent: str) -> dict:
 
 @mcp.tool()
 def get_latest_agent_report(agent: str, exclude_run_id: str | None = None) -> dict:
-    """Bir ajanın arşivdeki en son başarılı raporunu döndürür (dönemler arası karşılaştırma için)."""
+    """Bir ajanın arşivdeki en son başarılı raporunu döndürür (dönemler arası karşılaştırma için). Raporun dönemi
+    ve filtreleri `meta.params` içindedir; farklı ülke veya müşteri filtresiyle üretilmiş bir rapor karşılaştırılabilir
+    değildir."""
     _checked(agent, "ajan adı")
     for path in run_directories(reports_dir()):
         if exclude_run_id and path.name == exclude_run_id:
@@ -113,7 +123,7 @@ def get_latest_agent_report(agent: str, exclude_run_id: str | None = None) -> di
         except (OSError, ValueError):
             continue  # bozuk veya arşiv dışını gösteren dosya: bir önceki çalıştırmaya bakılır
         if payload.get("report"):
-            return envelope(payload, run_id=path.name)
+            return envelope(payload, run_id=path.name, params=_run_params(path))
     return envelope(None, notes=[f"'{agent}' için arşivde rapor bulunamadı."])
 
 

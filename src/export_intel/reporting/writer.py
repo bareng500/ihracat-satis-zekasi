@@ -11,6 +11,8 @@ Dizin yapısı (``reports`` MCP sunucusu bu yapıyı okur)::
 Raporlar şirketin ciro, marj ve müşteri bilgilerini içerdiği için POSIX sistemlerde çalıştırma dizinleri ``0700``,
 dosyalar ``0600`` izinleriyle (yalnızca sahibi okuyabilir) yazılır. Dosyalar önce geçici bir dosyaya yazılıp
 atomik olarak yerine taşınır; yarıda kalan bir yazma bozuk rapor bırakmaz.
+
+Her ajanın raporu ajan biter bitmez yazılır; çalıştırma yarıda kalsa bile tamamlanan raporlar kaybolmaz.
 """
 
 from __future__ import annotations
@@ -24,7 +26,7 @@ from typing import Any
 
 from export_intel.reporting.archive import is_safe_name
 from export_intel.reporting.markdown import render_agent_markdown, render_summary_markdown
-from export_intel.schemas import RunOutcome
+from export_intel.schemas import AgentResult, RunOutcome
 
 PRIVATE_DIR_MODE = 0o700
 PRIVATE_FILE_MODE = 0o600
@@ -85,6 +87,8 @@ def build_manifest(outcome: RunOutcome) -> dict[str, Any]:
             }
             for result in outcome.all_results()
         },
+        "warnings": outcome.warnings,
+        "interrupted": outcome.interrupted,
         "connected_servers": outcome.connected_servers,
         "failed_servers": outcome.failed_servers,
         "usage": outcome.total_usage().model_dump(),
@@ -95,21 +99,39 @@ class ReportWriter:
     def __init__(self, reports_dir: Path) -> None:
         self.reports_dir = Path(reports_dir)
 
-    def write(self, outcome: RunOutcome) -> Path:
+    def start(self, outcome: RunOutcome) -> Path:
+        """Çalıştırma dizinini oluşturur. Ajanlardan önce çağrılır: rapor dizinine yazılamıyorsa bu, para
+        harcanmadan anlaşılır."""
         run_dir = self.reports_dir / _safe_name(outcome.run_id, "çalıştırma kimliği")
         if not self.reports_dir.exists():
             make_private_dir(self.reports_dir)
         make_private_dir(run_dir)
-        agents_dir = make_private_dir(run_dir / "agents")
+        make_private_dir(run_dir / "agents")
         outcome.output_dir = str(run_dir)
+        return run_dir
 
+    def write_agent(self, outcome: RunOutcome, result: AgentResult) -> None:
+        """Tek bir ajanın sonucunu yazar."""
+        agents_dir = self.reports_dir / _safe_name(outcome.run_id, "çalıştırma kimliği") / "agents"
+        name = _safe_name(result.agent, "ajan adı")
+        write_private_text(agents_dir / f"{name}.json", result.model_dump_json(indent=2))
+        write_private_text(agents_dir / f"{name}.md", render_agent_markdown(result))
+
+    def discard(self, outcome: RunOutcome) -> None:
+        """Hiç rapor yazılmamış (boş) çalıştırma dizinini kaldırır; içinde dosya varsa dokunmaz."""
+        run_dir = self.reports_dir / _safe_name(outcome.run_id, "çalıştırma kimliği")
+        with contextlib.suppress(OSError):
+            (run_dir / "agents").rmdir()
+            run_dir.rmdir()
+            outcome.output_dir = None
+
+    def write(self, outcome: RunOutcome) -> Path:
+        run_dir = self.start(outcome)
         for result in outcome.all_results():
-            name = _safe_name(result.agent, "ajan adı")
-            write_private_text(agents_dir / f"{name}.json", result.model_dump_json(indent=2))
-            write_private_text(agents_dir / f"{name}.md", render_agent_markdown(result))
+            self.write_agent(outcome, result)
 
         write_private_text(run_dir / "summary.md", render_summary_markdown(outcome))
-        # Manifesto en son yazılır: rapor arşivi yalnızca run.json'u olan (tamamlanmış) çalıştırmaları listeler.
+        # Manifesto en son yazılır: rapor arşivi yalnızca run.json'u olan çalıştırmaları listeler.
         write_private_text(
             run_dir / "run.json",
             json.dumps(build_manifest(outcome), ensure_ascii=False, indent=2, default=str),

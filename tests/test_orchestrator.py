@@ -14,8 +14,12 @@ import pytest
 from conftest import CONFIG_DIR, FakeMCP, report_json, text_message, usage
 
 from export_intel.config import AgentOverride, load_config
-from export_intel.orchestrator import Orchestrator, PlanningError
+from export_intel.llm import LLMSetupError
+from export_intel.mcp_client.manager import MCPConnectionError
+from export_intel.orchestrator import Orchestrator, PlanningError, PreflightError
 from export_intel.orchestrator import orchestrator as orchestrator_module
+from export_intel.pricing import BudgetError
+from export_intel.reporting import list_runs
 from export_intel.schemas import AnalysisParams
 
 DISPLAY_NAME = re.compile(r'görevli "(.+?)" ajanısın')
@@ -56,6 +60,11 @@ class RecordingLLM:
     def __init__(self, *, plan: Any = None, failing: set[str] | None = None) -> None:
         self.plan = plan
         self.failing = failing or set()
+        #: Ajanın görünen adı → istek geldiğinde fırlatılacak hata.
+        self.errors: dict[str, BaseException] = {}
+        #: Yanıt vermeden bekleyen (iptal edilene kadar süren) ajanlar.
+        self.hanging: set[str] = set()
+        self.cancelled: list[str] = []
         self.calls: list[dict[str, Any]] = []
         self.active = 0
         self.max_active = 0
@@ -73,6 +82,15 @@ class RecordingLLM:
         display_name = DISPLAY_NAME.search(kwargs["system"]).group(1)
         if display_name in self.failing:
             raise RuntimeError(f"{display_name} çöktü")
+        if display_name in self.hanging:
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                self.cancelled.append(display_name)
+                raise
+        if display_name in self.errors:
+            await asyncio.sleep(0.02)  # diğer ajanlar bu sırada raporlarını bitirir
+            raise self.errors[display_name]
         self.active += 1
         self.max_active = max(self.max_active, self.active)
         await asyncio.sleep(0.005)
@@ -106,9 +124,18 @@ def fake_manager(monkeypatch: pytest.MonkeyPatch):
     return FakeManager
 
 
+SALES_CSV = """invoice_id,invoice_date,customer_id,product_id,country,quantity,net_amount_usd
+F1,2026-01-15,C1,P1,Almanya,10,1000
+F2,2026-06-20,C2,P1,Fransa,5,500
+"""
+
+
 @pytest.fixture
 def config(tmp_path: Path):
-    return load_config(CONFIG_DIR, data_dir=tmp_path / "data", reports_dir=tmp_path / "reports")
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    (data_dir / "sales.csv").write_text(SALES_CSV, encoding="utf-8")
+    return load_config(CONFIG_DIR, data_dir=data_dir, reports_dir=tmp_path / "reports")
 
 
 def make_orchestrator(config, **llm_options: Any) -> tuple[Orchestrator, RecordingLLM]:
@@ -244,6 +271,167 @@ def test_failing_agent_does_not_stop_the_run(config) -> None:
     assert outcome.synthesis.status == "completed"
 
 
+def test_synthesis_is_skipped_when_no_agent_has_a_report(config) -> None:
+    orchestrator, llm = make_orchestrator(config)
+    names = [step.agent for step in config.workflows["customer_360"].steps]
+    llm.failing = {display(orchestrator, name) for name in names}
+    outcome = asyncio.run(orchestrator.run_workflow("customer_360", PARAMS))
+    assert all(result.status == "failed" for result in outcome.results.values())
+    assert outcome.synthesis.status == "failed" and "sentez yapılmadı" in outcome.synthesis.error
+    assert display(orchestrator, "executive_summary") not in llm.order()  # boşuna ücretli istek gönderilmez
+
+
+def test_account_problem_before_any_report_stops_the_run(config) -> None:
+    orchestrator, llm = make_orchestrator(config)
+    names = [step.agent for step in config.workflows["quarterly_forecast"].steps]
+    llm.errors = {display(orchestrator, name): LLMSetupError("kimlik bilgisi bulunamadı") for name in names}
+    with pytest.raises(LLMSetupError, match="kimlik"):
+        asyncio.run(orchestrator.run_workflow("quarterly_forecast", PARAMS))
+    assert orchestrator.partial_outcome is None
+    assert list(config.settings.reports_dir.iterdir()) == []  # boş çalıştırma dizini bırakılmaz
+
+
+def test_account_problem_midway_keeps_finished_reports(config) -> None:
+    """Bakiye çalıştırmanın ortasında biterse o ana kadar üretilen (ücreti ödenmiş) raporlar kaybolmaz."""
+    orchestrator, llm = make_orchestrator(config)
+    llm.errors = {display(orchestrator, "sales_forecast"): LLMSetupError("bakiye yetersiz")}
+    outcome = asyncio.run(orchestrator.run_workflow("quarterly_forecast", PARAMS))
+    assert outcome.interrupted == "bakiye yetersiz"
+    assert outcome.results["demand_seasonality"].status == "completed"
+    assert outcome.results["currency_risk"].status == "completed"
+    for name in ("sales_forecast", "inventory_supply", "scenario_simulation"):
+        assert outcome.results[name].status == "failed"
+        assert "bakiye yetersiz" in outcome.results[name].error
+    assert outcome.synthesis.status == "failed"
+    assert outcome.synthesis.usage.requests == 0
+
+    (manifest,) = list_runs(config.settings.reports_dir)
+    assert manifest["interrupted"] == "bakiye yetersiz"
+    summary = (Path(outcome.output_dir) / "summary.md").read_text(encoding="utf-8")
+    assert "yarıda kaldı" in summary
+    assert "## Ajan özetleri" in summary
+
+
+def test_account_problem_during_synthesis_keeps_the_reports(config) -> None:
+    orchestrator, llm = make_orchestrator(config)
+    llm.errors = {display(orchestrator, "executive_summary"): LLMSetupError("bakiye yetersiz")}
+    outcome = asyncio.run(orchestrator.run_workflow("customer_360", PARAMS))
+    assert all(result.status == "completed" for result in outcome.results.values())
+    assert outcome.synthesis.status == "failed" and outcome.interrupted == "bakiye yetersiz"
+    assert (Path(outcome.output_dir) / "run.json").is_file()
+
+
+def test_cancelled_run_is_archived_with_the_finished_reports(config) -> None:
+    orchestrator, llm = make_orchestrator(config)
+    llm.hanging = {display(orchestrator, "sales_forecast")}
+
+    async def main() -> None:
+        task = asyncio.create_task(orchestrator.run_workflow("quarterly_forecast", PARAMS))
+        await asyncio.sleep(0.5)  # bağımsız ajanlar biter, sales_forecast yanıt bekler
+        task.cancel()  # Ctrl+C'nin yaptığı
+        await task
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(main())
+    assert llm.cancelled == [display(orchestrator, "sales_forecast")]
+    partial = orchestrator.partial_outcome
+    assert partial.interrupted == "Çalıştırma iptal edildi."
+    reports = [name for name, result in partial.results.items() if result.has_report]
+    assert reports == ["demand_seasonality", "currency_risk"]
+    assert len(partial.results) == 5
+    (manifest,) = list_runs(config.settings.reports_dir)
+    assert manifest["run_id"] == partial.run_id and manifest["interrupted"]
+
+
+def test_reports_are_written_as_soon_as_an_agent_finishes(config) -> None:
+    orchestrator, llm = make_orchestrator(config)
+    seen: list[set[str]] = []
+    original = llm.create
+
+    async def create(**kwargs: Any) -> Any:
+        if f'"{display(orchestrator, "executive_summary")}" ajanısın' in kwargs["system"]:
+            (run_dir,) = config.settings.reports_dir.iterdir()
+            seen.append({path.stem for path in (run_dir / "agents").glob("*.json")})
+            assert not (run_dir / "run.json").exists()  # arşiv, süren çalıştırmayı listelemez
+        return await original(**kwargs)
+
+    llm.create = create  # type: ignore[method-assign]
+    outcome = asyncio.run(orchestrator.run_workflow("customer_360", PARAMS))
+    assert seen == [set(outcome.results)]
+
+
+def test_unwritable_reports_directory_fails_before_spending(config, tmp_path: Path) -> None:
+    blocked = tmp_path / "dosya"
+    blocked.write_text("", encoding="utf-8")
+    config.settings.reports_dir = blocked / "raporlar"
+    orchestrator, llm = make_orchestrator(config)
+    with pytest.raises(OSError):
+        asyncio.run(orchestrator.run_agent("credit_risk", PARAMS))
+    assert llm.calls == []
+
+
+def test_run_stops_when_no_server_is_reachable(config) -> None:
+    FakeManager.unreachable = set(config.mcp_servers)
+    orchestrator, llm = make_orchestrator(config)
+    with pytest.raises(MCPConnectionError, match="Hiçbir MCP sunucusuna"):
+        asyncio.run(orchestrator.run_agent("credit_risk", PARAMS))
+    assert llm.calls == []
+
+
+def test_error_while_closing_servers_does_not_lose_the_result(config, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def broken_exit(self, *exc_info: object) -> None:
+        raise RuntimeError("alt süreç kapanmadı")
+
+    monkeypatch.setattr(FakeManager, "__aexit__", broken_exit)
+    orchestrator, _ = make_orchestrator(config)
+    outcome = asyncio.run(orchestrator.run_agent("credit_risk", PARAMS))
+    assert outcome.results["credit_risk"].status == "completed"
+    assert (Path(outcome.output_dir) / "run.json").is_file()
+
+
+def test_cost_limit_stops_new_agents_but_not_the_synthesis(config) -> None:
+    config.settings.orchestrator.max_parallel_agents = 1
+    config.settings.orchestrator.max_cost_usd = 0.001  # her sahte istek 0.0008 USD
+    orchestrator, llm = make_orchestrator(config)
+    outcome = asyncio.run(orchestrator.run_workflow("customer_360", PARAMS))
+    statuses = [result.status for result in outcome.results.values()]
+    assert statuses == ["completed", "completed", "budget_exceeded", "budget_exceeded", "budget_exceeded"]
+    assert outcome.synthesis.report is not None
+    assert any("Harcama sınırı (0.00 USD)" in warning for warning in outcome.warnings)
+    assert len(llm.calls) == 3
+    assert outcome.total_usage().cost_usd == pytest.approx(3 * 0.0008)
+
+
+def test_cost_limit_requires_known_prices(config) -> None:
+    config.settings.orchestrator.max_cost_usd = 5
+    config.settings.agents["credit_risk"] = AgentOverride(model="kurum-ici-model")
+    orchestrator, llm = make_orchestrator(config, plan={"reasoning": "", "steps": [], "needs_synthesis": False})
+    with pytest.raises(BudgetError, match="kurum-ici-model"):
+        asyncio.run(orchestrator.run_agent("credit_risk", PARAMS))
+    with pytest.raises(BudgetError, match="kurum-ici-model"):
+        asyncio.run(orchestrator.ask("Soru", PARAMS))
+    assert llm.calls == []
+
+
+def test_missing_data_is_reported_before_spending(config, tmp_path: Path) -> None:
+    orchestrator, llm = make_orchestrator(config)
+    later = AnalysisParams(start_date=date(2027, 1, 1), end_date=date(2027, 6, 30))
+    with pytest.raises(PreflightError, match="2026-01-15 → 2026-06-20"):
+        asyncio.run(orchestrator.run_workflow("monthly_review", later))
+    config.settings.data_dir = tmp_path / "bos"
+    with pytest.raises(PreflightError, match="tablo bulunamadı"):
+        asyncio.run(orchestrator.run_workflow("monthly_review", PARAMS))
+    assert llm.calls == [] and FakeManager.instances == []
+
+
+def test_unmatched_filters_become_warnings(config) -> None:
+    orchestrator, _ = make_orchestrator(config)
+    params = PARAMS.model_copy(update={"countries": ["Japonya"]})
+    outcome = asyncio.run(orchestrator.run_agent("sales_performance", params))
+    assert any("Japonya" in warning for warning in outcome.warnings)
+    assert "Japonya" in (Path(outcome.output_dir) / "summary.md").read_text(encoding="utf-8")
+
+
 def test_agent_creation_error_becomes_failed_result(config, monkeypatch: pytest.MonkeyPatch) -> None:
     orchestrator, _ = make_orchestrator(config)
     original = orchestrator.registry.create
@@ -318,6 +506,23 @@ def test_ask_with_unparsable_plan_falls_back(config) -> None:
     assert list(outcome.results) == ["sales_performance", "product_profitability", "sales_forecast"]
     assert all(step.task == "Genel durum?" for step in outcome.plan.steps)
     assert outcome.synthesis is not None
+
+
+def test_truncated_plan_is_requested_again_with_more_room(config) -> None:
+    plan = json.dumps({"reasoning": "", "steps": [{"agent": "credit_risk", "task": "t"}], "needs_synthesis": False})
+    orchestrator, llm = make_orchestrator(config)
+    replies = [text_message('{"reasoning": "yarım', "max_tokens"), text_message("", "schema_enforcement_failed"),
+               text_message(plan)]
+
+    async def create(**kwargs: Any) -> Any:
+        llm.calls.append(kwargs)
+        return replies.pop(0)
+
+    llm.create = create  # type: ignore[method-assign]
+    result, planner_usage = asyncio.run(orchestrator.planner.plan("Soru", PARAMS))
+    assert [step.agent for step in result.steps] == ["credit_risk"]
+    assert [call["max_tokens"] for call in llm.calls] == [16000, 64000, 64000]
+    assert planner_usage.requests == 3 and planner_usage.cost_usd > 0
 
 
 def test_ask_planner_refusal_raises(config) -> None:

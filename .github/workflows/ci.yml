@@ -82,3 +82,12 @@ jobs:
           export-intel security-check
           export-intel agents
           export-intel workflows
+      - name: Kimlik bilgisi olmadan gerçek çalıştırma
+        # MCP sunucularını başlatır, veriyi denetler ve ilk Claude isteğinde anlaşılır bir hatayla durur (ücretsiz).
+        run: |
+          code=0
+          export-intel run sales_performance --data-dir demo-data --reports-dir demo-reports > run.log 2>&1 || code=$?
+          cat run.log
+          test "$code" -eq 1
+          grep -q "kimlik bilgisi bulunamadı" run.log
+          test -z "$(ls -A demo-reports)"

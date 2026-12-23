@@ -28,7 +28,7 @@ class FakeSession:
 
 
 def manager_with_session(result: Any, *, max_result_chars: int = 60000) -> tuple[MCPConnectionManager, FakeSession]:
-    manager = MCPConnectionManager({}, max_result_chars=max_result_chars)
+    manager = MCPConnectionManager({"erp": server("erp")}, max_result_chars=max_result_chars)
     session = FakeSession(result)
     manager._sessions["erp"] = session  # type: ignore[assignment]
     item = binding("erp", "get_sales_summary")
@@ -115,6 +115,19 @@ def test_call_tool_uses_structured_content_and_errors() -> None:
     manager, _ = manager_with_session(tool_result("Hata: geçersiz tarih", is_error=True))
     outcome = call(manager)
     assert outcome.is_error is True and "geçersiz tarih" in outcome.text
+
+
+def test_unresponsive_tool_times_out() -> None:
+    manager, session = manager_with_session(None)
+    manager._configs["erp"].tool_timeout_seconds = 0.01
+
+    async def hang(name: str, arguments: dict) -> Any:
+        await asyncio.sleep(30)
+
+    session.call_tool = hang  # type: ignore[method-assign]
+    outcome = call(manager)
+    assert outcome.is_error is True
+    assert "0.01 saniyede yanıt vermedi" in outcome.text
 
 
 def test_call_tool_truncates_long_results() -> None:

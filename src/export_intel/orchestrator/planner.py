@@ -12,13 +12,22 @@ from datetime import date
 
 from export_intel.agents.registry import AgentRegistry
 from export_intel.config import Settings
-from export_intel.llm import ClaudeClient, refusal_details, text_of
+from export_intel.llm import (
+    DISCARD_STOP_REASONS,
+    MAX_DISCARDED_RESPONSES,
+    ClaudeClient,
+    refusal_details,
+    structured_text,
+)
+from export_intel.pricing import PriceBook
 from export_intel.schemas import AnalysisParams, ExecutionPlan, PlanStep, UsageStats, plan_schema
 
 logger = logging.getLogger(__name__)
 
 SYNTHESIS_CATEGORY = "sentez"
 PLANNER_MAX_TOKENS = 16000
+#: Plan ilk çıktı sınırına sığmazsa (uzun düşünme) ikinci istekte kullanılan sınır.
+PLANNER_RETRY_MAX_TOKENS = 64000
 
 #: Planlayıcı yanıtı ayrıştırılamazsa kullanılacak genel amaçlı ajanlar.
 FALLBACK_AGENTS = ("sales_performance", "product_profitability", "sales_forecast")
@@ -84,20 +93,31 @@ class Planner:
     async def plan(self, question: str, params: AnalysisParams) -> tuple[ExecutionPlan, UsageStats]:
         names = self.candidate_agents()
         usage = UsageStats()
-        response = await self.llm.create(
-            model=self.settings.orchestrator_model,
-            system=self.system_prompt(),
-            messages=[{"role": "user", "content": self.user_message(question, params)}],
-            effort=self.settings.orchestrator.effort,
-            output_schema=plan_schema(names),
-            max_tokens=PLANNER_MAX_TOKENS,
-        )
-        usage.add(getattr(response, "usage", None))
+        model = self.settings.orchestrator_model
+        prices = PriceBook(self.settings.llm.prices)
+        max_tokens = PLANNER_MAX_TOKENS
+        for attempt in range(MAX_DISCARDED_RESPONSES + 1):
+            response = await self.llm.create(
+                model=model,
+                system=self.system_prompt(),
+                messages=[{"role": "user", "content": self.user_message(question, params)}],
+                effort=self.settings.orchestrator.effort,
+                output_schema=plan_schema(names),
+                max_tokens=max_tokens,
+            )
+            usage.add(getattr(response, "usage", None), model=model, prices=prices)
+            if response.stop_reason == "max_tokens":
+                max_tokens = PLANNER_RETRY_MAX_TOKENS
+            elif response.stop_reason not in DISCARD_STOP_REASONS:
+                break
+            logger.warning(
+                "Plan yarım kaldı (deneme %s/%s): %s", attempt + 1, MAX_DISCARDED_RESPONSES + 1, response.stop_reason
+            )
 
         if response.stop_reason == "refusal":
             raise PlanningError(refusal_details(response))
 
-        plan = self._parse(text_of(response.content), names, question)
+        plan = self._parse(structured_text(response.content), names, question)
         logger.info("Plan: %s", ", ".join(step.agent for step in plan.steps) or "(boş)")
         return plan, usage
 
