@@ -30,6 +30,7 @@ from export_intel.orchestrator.planner import SYNTHESIS_CATEGORY, Planner
 from export_intel.orchestrator.preflight import PreflightError, check_data
 from export_intel.orchestrator.scheduling import execution_order, in_run_dependencies
 from export_intel.pricing import BudgetError, PriceBook, RunBudget
+from export_intel.reporting.archive import list_runs
 from export_intel.reporting.writer import ReportWriter
 from export_intel.schemas import AgentResult, AnalysisParams, RunOutcome, UsageStats, utcnow
 
@@ -86,7 +87,7 @@ class Orchestrator:
         self.llm = llm or ClaudeClient(config.settings.llm)
         self.planner = Planner(self.llm, self.registry, self.settings)
         self.writer = ReportWriter(self.settings.reports_dir)
-        #: Hatayla veya Ctrl+C ile yarıda kalan son çalıştırmanın kaydedilen sonucu (rapor yoksa None).
+        #: Hatayla veya Ctrl+C ile yarıda kalan son çalıştırmanın sonucu (hiç rapor yoksa ``output_dir`` None).
         self.partial_outcome: RunOutcome | None = None
 
     @classmethod
@@ -138,6 +139,14 @@ class Orchestrator:
                     "Fiyatını settings.yaml içindeki llm.prices bölümüne ekleyin."
                 )
         return RunBudget(limit, spent_usd)
+
+    def _check_data(self, agents: Iterable[str], params: AnalysisParams) -> list[str]:
+        """Ajanların okuyacağı veriyi denetler (``check_data``) ve uyarıları döndürür.
+
+        Yalnızca arşivdeki raporları birleştiren sentez ajanı güncel satış verisi olmadan da çalışabilir.
+        """
+        analysts = [name for name in agents if self.registry.spec(name).category != SYNTHESIS_CATEGORY]
+        return check_data(self.settings.data_dir, self.config.mcp_servers, self.required_servers(analysts), params)
 
     def _model(self, agent: str) -> str:
         return self.settings.agent_override(agent).model or self.settings.llm.default_model
@@ -196,6 +205,12 @@ class Orchestrator:
         params = params or self.default_params()
         # Harcama sınırı uygulanamıyorsa bu, ücretli planlayıcı isteğinden önce anlaşılsın.
         self._budget([self.settings.orchestrator_model, *map(self._model, self.registry.names())])
+        try:
+            self._check_data(self.registry.names(), params)
+        except PreflightError:
+            # Veri yoksa ücretli planlayıcı isteği boşa gider; ama arşivde rapor varsa soru onlardan yanıtlanabilir.
+            if not list_runs(self.settings.reports_dir, limit=1):
+                raise
         plan, planner_usage = await self.planner.plan(question, params)
 
         steps = [Step(step.agent, step.task) for step in plan.steps]
@@ -230,11 +245,7 @@ class Orchestrator:
 
         all_agents = [*tasks, synthesizer] if synthesizer else list(tasks)
         budget = self._budget(map(self._model, all_agents), outcome.planner_usage.cost_usd)
-        # Yalnızca arşivdeki raporları birleştiren sentez ajanı güncel satış verisi olmadan da çalışabilir.
-        analysts = [name for name in tasks if self.registry.spec(name).category != SYNTHESIS_CATEGORY]
-        outcome.warnings += check_data(
-            self.settings.data_dir, self.config.mcp_servers, self.required_servers(analysts), outcome.params
-        )
+        outcome.warnings += self._check_data(tasks, outcome.params)
 
         servers = self.required_servers(all_agents)
         logger.info(
@@ -358,6 +369,11 @@ class Orchestrator:
         except LLMSetupError as exc:
             outcome.interrupted = _stop_reason(exc)
             return self._failed(name, None, str(exc), request.usage)
+        except BaseException as exc:
+            # İptal edilen sentezin harcaması da çalıştırmanın maliyetinde görünmeli.
+            error = f"Çalıştırma durduğu için tamamlanamadı: {_stop_reason(exc)}"
+            outcome.synthesis = self._failed(name, None, error, request.usage)
+            raise
 
     async def _run_one(self, name: str, request: AgentRequest, mcp: MCPConnectionManager) -> AgentResult:
         try:
@@ -396,13 +412,16 @@ class Orchestrator:
             logger.warning("[%s] raporu yazılamadı, çalıştırma sonunda yeniden denenecek: %s", result.agent, exc)
 
     def _save_interrupted(self, outcome: RunOutcome, exc: BaseException) -> None:
-        """Yarıda kalan çalıştırmayı arşive kaydeder; hiç rapor yoksa boş dizini kaldırır."""
-        if not outcome.has_reports:
-            self.writer.discard(outcome)
-            return
+        """Yarıda kalan çalıştırmayı arşive kaydeder; hiç rapor yoksa boş dizini kaldırır.
+
+        ``partial_outcome`` iki durumda da doldurulur: rapor çıkmasa bile yapılan harcama gösterilebilsin.
+        """
         outcome.interrupted = _stop_reason(exc)
         outcome.finished_at = utcnow()
         self.partial_outcome = outcome
+        if not outcome.has_reports:
+            self.writer.discard(outcome)
+            return
         try:
             self.writer.write(outcome)
         except OSError as error:

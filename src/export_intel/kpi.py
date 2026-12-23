@@ -314,7 +314,8 @@ def compute_kpis(
     if all_sales.empty:
         raise ValueError(" ".join(["Seçilen filtrelerle satış bulunamadı.", *unmatched]))
 
-    start, end = resolve_period(all_sales, start_date, end_date, months)
+    # Dönem sonu filtrelenmemiş veriden alınır: satışı durmuş bir ülkede dönem son satışa çekilirse durgunluk gizlenir.
+    start, end = resolve_period(store.sales(), start_date, end_date, months)
     previous_start, previous_end = start - pd.DateOffset(years=1), end - pd.DateOffset(years=1)
     current = filter_dates(all_sales, "invoice_date", _iso(start), _iso(end))
     previous = filter_dates(all_sales, "invoice_date", _iso(previous_start), _iso(previous_end))
@@ -443,6 +444,7 @@ def compute_kpis(
         add(key, label, "Yoğunlaşma", unit, concentration_now[key], concentration_before[key], better=False)
 
     comparison = previous if has_previous else None
+    notes.extend(store.reading_notes())
     snapshot.top_countries = _top_entities(current, comparison, "country", (), top_n)
     snapshot.top_customers = _top_entities(current, comparison, "customer_id", ("customer_name", "country"), top_n)
     return snapshot

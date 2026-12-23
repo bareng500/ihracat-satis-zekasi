@@ -73,6 +73,17 @@ def kpi_store(make_store) -> DataStore:
     )
 
 
+def test_default_period_ends_with_the_company_data(kpi_store) -> None:
+    # Fransa'nın son satışı 10 Şubat; dönem yine de şirket verisinin sonuna kadar sürer.
+    assert compute_kpis(kpi_store, countries=["Fransa"]).end_date == date(2026, 2, 20)
+
+
+def test_numbers_read_by_assumption_are_noted(make_store) -> None:
+    sale = _sale("I1", "2026-01-10", "C1", "P1", 1, 100.0, "Almanya") | {"quantity": "1.234"}
+    data_store = make_store({"sales": [sale]}, activate=False)
+    assert any(note.startswith("sales.quantity: 1 değerin") for note in compute_kpis(data_store).notes)
+
+
 def test_resolve_period() -> None:
     sales = pd.DataFrame({"invoice_date": pd.to_datetime(["2026-03-05", "2026-11-17"])})
     start, end = resolve_period(sales, None, None, months=12)

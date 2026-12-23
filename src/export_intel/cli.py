@@ -216,11 +216,10 @@ def _execute(config: AppConfig, runner: Callable[[Any], Awaitable[RunOutcome]]) 
         console.print(message)
         partial = getattr(created[0], "partial_outcome", None) if created else None
         if partial is not None:
-            count = sum(1 for result in partial.all_results() if result.has_report)
-            console.print(
-                f"Tamamlanan {count} ajanın raporu kaydedildi: [bold]{escape(str(partial.output_dir))}[/bold]\n"
-                f"O ana kadarki kullanım: {_usage_text(partial)}"
-            )
+            if count := sum(1 for result in partial.all_results() if result.has_report):
+                console.print(f"Tamamlanan {count} ajanın raporu kaydedildi: [bold]{escape(str(partial.output_dir))}[/bold]")
+            if partial.total_usage().requests:
+                console.print(f"O ana kadarki kullanım: {_usage_text(partial)}")
         return typer.Exit(code)
 
     try:

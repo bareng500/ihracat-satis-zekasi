@@ -174,6 +174,8 @@ def sales_with_costs(
         frame, start_date, end_date, countries, product_categories, product_ids, customer_ids
     ).copy()
 
+    # Satış dosyasında aynı adda ek bir sütun varsa birleştirmede çakışır; maliyetin kaynağı aşağıdaki sıradır.
+    frame = frame.drop(columns="unit_cost_usd", errors="ignore")
     costs = pd.DataFrame(columns=["product_id", "period_month", "unit_cost_usd"])
     if store.has("product_costs"):
         costs = store.table("product_costs")[["product_id", "period", "unit_cost_usd"]].dropna()

@@ -47,12 +47,24 @@ def _product_hs_codes(product_ids: list[str] | None, product_categories: list[st
     return products
 
 
-def _requested_hs6(hs_codes: list[str] | None, product_ids: list[str] | None) -> set[str]:
-    codes = {_digits(code)[:6] for code in as_list(hs_codes) if _digits(code)}
-    if product_ids:
-        products = _product_hs_codes(product_ids, None)
-        codes |= {code for code in _hs6(products["hs_code"]) if code}
-    return codes
+def _requested_hs6(hs_codes: list[str] | None, product_ids: list[str] | None) -> tuple[set[str] | None, list[str]]:
+    """İstenen HS alt başlıkları ve notlar. Kod veya ürün istenmediyse None (filtre yok).
+
+    GTİP kodu olmayan bir ürün istendiğinde küme boş kalır; bu "filtre yok" sayılırsa bütün kayıtlar o ürüne aitmiş
+    gibi görünürdü.
+    """
+    requested_codes, requested_products = as_list(hs_codes), as_list(product_ids)
+    if not requested_codes and not requested_products:
+        return None, []
+    codes = {_digits(code)[:6] for code in requested_codes if _digits(code)}
+    notes = []
+    if requested_products:
+        products = _product_hs_codes(requested_products, None)
+        product_codes = _hs6(products["hs_code"])
+        codes |= {code for code in product_codes if code}
+        if without := products.loc[product_codes == "", "product_id"].astype(str).tolist():
+            notes.append(f"GTİP kodu olmadığı için ürüne özel kayıtları kontrol edilemeyen ürünler: {', '.join(without)}.")
+    return codes, notes
 
 
 @mcp.tool()
@@ -81,16 +93,16 @@ def get_tariff_rates(
     tariffs = store().table("tariffs")
     tariffs = filter_values(tariffs, "destination_country", countries).copy()
     tariffs["hs6"] = _hs6(tariffs["hs_code"])
-    wanted = _requested_hs6(hs_codes, product_ids)
-    if wanted:
-        tariffs = tariffs[tariffs["hs6"].isin(wanted)]
+    wanted, notes = _requested_hs6(hs_codes, product_ids)
+    if wanted is not None:
+        tariffs = tariffs[tariffs["hs6"].isin(wanted)].copy()
     if "preferential_rate_pct" in tariffs.columns:
         tariffs["effective_rate_pct"] = tariffs["preferential_rate_pct"].fillna(tariffs["mfn_rate_pct"])
         tariffs["preference_margin_pts"] = tariffs["mfn_rate_pct"] - tariffs["effective_rate_pct"]
     else:
         tariffs["effective_rate_pct"] = tariffs["mfn_rate_pct"]
     tariffs = tariffs.sort_values(["destination_country", "hs6"])
-    return envelope(records(tariffs, limit), total_rows=len(tariffs))
+    return envelope(records(tariffs, limit), total_rows=len(tariffs), notes=notes)
 
 
 @mcp.tool()
@@ -115,18 +127,21 @@ def check_trade_restrictions(
     tüm ürünleri için geçerlidir."""
     restrictions = store().table("trade_restrictions")
     restrictions = filter_values(restrictions, "country", countries).copy()
-    wanted = _requested_hs6(hs_codes, product_ids)
-    if wanted and "hs_code_prefix" in restrictions.columns:
+    wanted, notes = _requested_hs6(hs_codes, product_ids)
+    if wanted is not None and "hs_code_prefix" in restrictions.columns:
         prefixes = restrictions["hs_code_prefix"].map(_digits)
 
         def _applies(prefix: str) -> bool:
             return not prefix or any(code.startswith(prefix) or prefix.startswith(code) for code in wanted)
 
-        restrictions = restrictions[prefixes.map(_applies)]
+        restrictions = restrictions[prefixes.map(_applies).astype(bool)]
     return envelope(
         records(restrictions, None),
         total_rows=len(restrictions),
-        notes=["Mevzuat bilgileri veri setindeki kayıtlara dayanır; işlem öncesi güncel resmî kaynaklarla teyit edilmelidir."],
+        notes=[
+            "Mevzuat bilgileri veri setindeki kayıtlara dayanır; işlem öncesi güncel resmî kaynaklarla teyit edilmelidir.",
+            *notes,
+        ],
     )
 
 

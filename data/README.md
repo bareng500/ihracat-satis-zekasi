@@ -27,6 +27,7 @@ referansları (ör. `sales.customer_id` → `customers.customer_id`) kontrol ede
   tutarları dosyaya yazmadan önce çevirin.
 - Ülke, kategori ve müşteri filtreleri büyük/küçük harfe ve Türkçe `i/ı` farkına duyarsızdır (`italya`, `İTALYA` ile
   eşleşir). Raporlarda ise her yazım ayrı satır olur; aynı ülke için tüm tablolarda aynı yazımı kullanın.
+- Filtrelenmek istenen sütun veride yoksa (ör. ürün kataloğunda `status`) araç, filtreyi yok saymak yerine hata verir.
 - Tablo eksikse yalnızca o tabloya dayanan araçlar "veri yok" yanıtı döner; ajanlar bunu raporlarındaki
   `data_gaps` alanında belirtir.
 
@@ -44,9 +45,11 @@ yaygın yazımlar da okunur:
 | Sayı | `1234.56`, `1234,56`, `1.234,56`, `1,234.56` |
 
 - Yılı sonda olan tarihler **gün önce** okunur (`05/03/2026` → 5 Mart). Sütunda `03/25/2026` gibi ancak ay önce
-  okunabilecek değerler varsa sütunun tamamı ay önce okunur. Kullanılan sıra `validate-data` çıktısında yazar.
-- Ondalık ayırıcı, dosyadaki kesin değerlerden (`10,5` veya `1.234,56`) anlaşılır. `1.234` gibi iki türlü okunabilen
-  değerler ve kanıt yoksa uygulanan varsayım `validate-data` çıktısında uyarı olarak gösterilir.
+  okunabilecek değerler varsa sütunun tamamı ve dosyanın hangi sırayla yazıldığı anlaşılamayan diğer tarih sütunları
+  ay önce okunur. Kullanılan sıra `validate-data` çıktısında yazar.
+- Ondalık ayırıcı, dosyadaki kesin değerlerden (`10,5` veya `1.234,56`) anlaşılır. Kanıt yoksa veya çelişkiliyse
+  `1.234` gibi iki türlü okunabilen değerler en olası yazımla okunur; `validate-data`, `kpi` ve ajan çalıştırmaları
+  bunu uyarı olarak gösterir. Uyarı görürseniz dosyayı binlik ayırıcı olmadan yeniden dışa aktarın.
 - Para birimi simgesi içeren tutarlar (`1.250 €`) okunmaz ve boş kabul edilir; simgeyi ayrı `currency` sütununda verin.
 - Okunamayan değerler tahmin edilmez: boş kabul edilir ve `validate-data` tarafından örnekleriyle listelenir.
 
@@ -313,7 +316,7 @@ Vade tarihi olmayan açık alacaklar yaşlandırmada "Vade tarihi yok" satırın
 
 Her depo için en son `snapshot_date` tarihli kayıtlar kullanılır. Bu yüzden her anlık görüntü, deponun stoktaki bütün
 ürünlerini içermelidir; son görüntüde bulunmayan ürünün o depoda stoğu yok sayılır. Yalnızca değişen ürünleri içeren
-dosyalar stoğu eksik gösterir.
+dosyalar stoğu eksik gösterir. Aynı gün içinde birden fazla görüntü varsa ürünün en son saatteki kaydı kullanılır.
 
 ### `production_capacity`
 

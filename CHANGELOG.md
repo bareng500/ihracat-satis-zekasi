@@ -23,12 +23,26 @@ ajan döngüsü ve kurulum tarafındaki eksikleri giderir.
   satışlar marj hesabından düşüyordu.
 - **Stok:** Depoların sayım tarihleri farklıysa her deponun kendi son sayımı kullanılıyor.
 - Yanlış yazılmış ileri tarihli tek bir fatura (ör. 2062) bütün dönemleri kaydırmıyor.
+- **Yok sayılan filtreler:** Alacak tablosunda ayrı bir `country` sütunu varsa veya filtrelenecek sütun hiç yoksa ülke
+  filtresi uyarısız yok sayılıp bütün veri dönüyordu. Artık müşteri kartındaki ülke kullanılıyor, sütun yoksa hata
+  veriliyor. GTİP kodu olmayan bir ürün de artık bütün tarife ve kısıtlamalarla eşleşmiyor.
+- **Bütçe karşılaştırması:** Bütçesi olmayan ayların satışı gerçekleşmeye katılıp oranı şişiriyordu; bu aylar dışarıda
+  bırakılıp not ediliyor (`kpi` ile aynı kural).
+- **ABC-XYZ:** Talep değişkenliği verinin kapsamadığı veya yarım kalan aylarla ölçülüyordu; ABC ile aynı dönemin tam
+  ayları kullanılıyor.
+- **Gösterge panosu:** Filtreli panoda dönem, filtrelenen ülkenin son satışında bitiyor ve satışın durduğu
+  görünmüyordu; dönem artık şirket verisinin sonunda bitiyor.
+- **Para birimi boş satırlar** döviz pozisyonundan düşüyor, diğer para birimlerinin payı büyüyordu; ayrı satırda
+  gösteriliyor.
+- `get_cost_structure` dönem parametresi tam tarih veya yıl olarak verildiğinde yanlış ayları seçiyordu. Satış dosyasında
+  `unit_cost_usd` adlı ek bir sütun olması marj hesaplarını çökertiyordu.
 
 ### Düzeltilenler: kaybolan sonuçlar ve hatalar
 
 - Akış ortasında kopan bağlantı veya geçici sunucu hatası ajanın bütün işini kaybettiriyordu; istek yeniden deneniyor.
 - Raporlar yalnızca çalıştırma bittiğinde yazılıyordu. Artık her rapor ajanı biter bitmez kaydediliyor; yarıda kalan
   çalıştırmalar nedeni ile birlikte arşivde kalıyor.
+- Rapor çıkmadan durdurulan veya sentez sırasında iptal edilen çalıştırmaların harcaması gösterilmiyordu.
 - Kimlik bilgisi yokken komut Python hatasıyla çöküyordu; artık ne yapılacağını söyleyen bir mesaj veriyor.
 - Şemaya uymayan veya zaman aşımına uğrayan yanıtlardaki araç çağrıları çalıştırılmıyor; yanıt yeniden isteniyor.
 - Yanıt vermeyen bir MCP aracı ajanı süresiz bekletebiliyordu (`tool_timeout_seconds`, varsayılan 120).
@@ -39,7 +53,8 @@ ajan döngüsü ve kurulum tarafındaki eksikleri giderir.
 - **Tahmini maliyet ve harcama sınırı:** her çalıştırmada tahmini tutar, `--max-cost` ve
   `orchestrator.max_cost_usd`, özel fiyatlar için `llm.prices`.
 - **`export-intel init`:** varsayılan yapılandırma dosyalarını ve veri sözlüğünü çalışma dizinine yazar.
-- **Ön denetim:** veri yoksa, okunamıyorsa veya seçilen dönemde satış yoksa ajanlar başlatılmaz.
+- **Ön denetim:** veri yoksa, okunamıyorsa veya seçilen dönemde satış yoksa ajanlar başlatılmaz; `ask` komutunda
+  planlayıcı isteği de gönderilmez (arşivde rapor varsa soru onlardan yanıtlanabilir).
 - `validate-data`: tarih sırası, belirsiz sayılar, birebir aynı satırlar, gelecek tarihli faturalar, yazım farkları,
   ters yazılmış kurlar, çelişen tahsilat bilgileri ve sıfır/negatif birim maliyet denetimleri.
 - `run.json` ve `RunOutcome`: `warnings`, `interrupted` ve tahmini maliyet alanları.

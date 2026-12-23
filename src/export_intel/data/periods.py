@@ -55,12 +55,14 @@ def complete_periods(
     """Seçilen aralıktaki tam dönemleri bulur.
 
     ``dates`` filtrelenmemiş satış tarihleridir. Son dönem, analiz dönem bitmeden kesiliyorsa ya da veri dönem
-    sonundan olağandan uzun bir süre önce bitiyorsa eksik sayılır ve dışarıda bırakılır.
+    sonundan olağandan uzun bir süre önce bitiyorsa eksik sayılır ve dışarıda bırakılır. Verinin ilk dönemi de veri
+    dönem ortasında başlıyorsa aynı şekilde dışarıda kalır.
     """
     dates = past_dates(dates)
     if dates.empty:
         raise ValueError("Satış tablosunda geçerli fatura tarihi yok.")
-    data_end = dates.max().normalize()
+    data_start, data_end = dates.min().normalize(), dates.max().normalize()
+    allowed_gap = max(MIN_GAP_DAYS, _usual_gap_days(dates))
     requested_end = parse_date(end_date, end=True) if end_date else None
     end = min(data_end, requested_end) if requested_end is not None else data_end
 
@@ -69,7 +71,7 @@ def complete_periods(
     if requested_end is not None and requested_end < period_end:
         complete = False
     else:
-        complete = (period_end - data_end).days <= max(MIN_GAP_DAYS, _usual_gap_days(dates))
+        complete = (period_end - data_end).days <= allowed_gap
 
     notes: list[str] = []
     partial = None
@@ -84,4 +86,9 @@ def complete_periods(
         if start.normalize() > first.start_time and dates.min() < start:
             notes.append(f"İlk dönem ({first}) ortasından başladığı için hesaba katılmadı.")
             first += 1
+    opening = data_start.to_period(code)
+    starts_late = (data_start - opening.start_time).days > allowed_gap
+    if starts_late and opening < last and (first is None or first <= opening):
+        notes.append(f"Veri {data_start.date().isoformat()} tarihinde başladığı için ilk dönem ({opening}) hesaba katılmadı.")
+        first = opening + 1
     return PeriodWindow(first, last, partial, notes)

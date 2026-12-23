@@ -6,10 +6,12 @@ yerine 1,234 adet). Bu modülün kuralları bu yüzden tahmine değil, dosyadaki
 
 - **Tarih:** ISO 8601 her zaman geçerlidir. Yılı sonda olan yazımlar gün önce okunur (``05.03.2026`` → 5 Mart).
   ``/`` veya ``-`` ile ayrılmış bir sütunda ikinci sayı 12'yi aşıyor, birinci hiç aşmıyorsa (``03/25/2026``) sütunun
-  tamamı ay önce okunur. Tanınmayan yazımlar boş kalır.
+  tamamı ay önce okunur; aynı dosyada kendi kanıtı olmayan tarih sütunları da bu sırayı izler. Tanınmayan yazımlar
+  boş kalır.
 - **Sayı:** Ondalık ayırıcı önce sütundaki, sonra dosyadaki tartışmasız değerlerden (``10,5``, ``1.234,56``)
-  çıkarılır. Kanıt yoksa ``1.234`` gibi değerler dosya biçiminin varsayılanıyla okunur ve ``unclear`` olarak
-  işaretlenir; veri doğrulaması bunları uyarı olarak gösterir.
+  çıkarılır. Kanıt yoksa, zayıfsa veya çelişiyorsa ``1.234`` gibi değerler en olası yazımla okunur ve
+  ``unclear`` olarak işaretlenir; veri doğrulaması, gösterge panosu ve ajan çalıştırmaları bunu uyarı olarak
+  gösterir.
 - **CSV:** Ayırıcı (``,`` ``;`` sekme ``|``) başlık satırından, karakter kodlaması (UTF-8, UTF-16, Windows-1254)
   dosya içeriğinden bulunur.
 """
@@ -90,22 +92,42 @@ def _is_number(values: pd.Series) -> bool:
     return bool(pd.api.types.is_numeric_dtype(values) and not pd.api.types.is_bool_dtype(values))
 
 
-def _is_month_first(parts: pd.DataFrame) -> bool:
-    """``/`` veya ``-`` ile yazılmış, yılı sonda olan tarihlerde ay önce mi yazılmış?"""
+def _month_first_evidence(parts: pd.DataFrame) -> bool | None:
+    """``/`` veya ``-`` ile yazılmış, yılı sonda olan tarihlerin sırası: True ay önce, False gün önce, None belirsiz."""
     flexible = parts["separator"].isin(["/", "-"])
     first = pd.to_numeric(parts["first"].where(flexible), errors="coerce")
     second = pd.to_numeric(parts["second_part"].where(flexible), errors="coerce")
-    return bool((second > 12).any() and not (first > 12).any())
+    if (first > 12).any():
+        return False
+    return True if (second > 12).any() else None
 
 
-def _iso_dates(text: pd.Series) -> pd.Series:
+def months_come_first(frame: pd.DataFrame, columns: Iterable[str]) -> bool:
+    """Tablonun bir tarih sütunu ayın önce yazıldığını kanıtlıyor ve hiçbiri tersini göstermiyorsa True.
+
+    Aynı dosyadaki tarihler aynı ayarla yazılır: kendi içinde kanıt bulunmayan sütun (ör. yalnızca ``04/05/2026``)
+    diğer sütunların sırasıyla okunmalıdır.
+    """
+    evidence = set()
+    for column in columns:
+        if column not in frame.columns:
+            continue
+        values = frame[column]
+        if _is_number(values) or pd.api.types.is_datetime64_any_dtype(values):
+            continue
+        parts = _text(values.drop_duplicates()).str.extract(_YEAR_LAST)
+        evidence.add(_month_first_evidence(parts))
+    return True in evidence and False not in evidence
+
+
+def _iso_dates(text: pd.Series, month_first: bool) -> pd.Series:
     """Yılı başta/sonda olan ve ay adı içeren yazımları ISO 8601 metnine çevirir; diğerleri olduğu gibi kalır."""
     result = text.copy()
 
     year_last = text.str.extract(_YEAR_LAST)
     year_first = text.str.extract(_YEAR_FIRST)
-    month_first = _is_month_first(year_last)
-    swap = year_last["separator"].isin(["/", "-"]) & month_first
+    evidence = _month_first_evidence(year_last)
+    swap = year_last["separator"].isin(["/", "-"]) & (month_first if evidence is None else evidence)
     for parts, day, month in (
         (
             year_last,
@@ -132,8 +154,10 @@ def _iso_dates(text: pd.Series) -> pd.Series:
     return result
 
 
-def to_datetimes(values: pd.Series) -> pd.Series:
+def to_datetimes(values: pd.Series, *, month_first: bool = False) -> pd.Series:
     """Tarih sütununu saat dilimsiz ``datetime64`` türüne çevirir; okunamayan değerler ve yalın yıllar NaT olur.
+
+    ``month_first``, sütunun kendisinde gün/ay sırasına ilişkin kanıt yoksa geçerlidir (``months_come_first``).
 
     Saat dilimi bilgisi yerel saat korunarak atılır (``2026-01-31T23:30+03:00`` → 31 Ocak): fatura günü değişmez.
     """
@@ -143,7 +167,7 @@ def to_datetimes(values: pd.Series) -> pd.Series:
     if text.str.contains(":", regex=False, na=False).any():
         text = text.str.replace(_TIMEZONE, r"\1", regex=True)
     text = text.where(~_matches(text, r"\d{4}"), np.nan)
-    return pd.to_datetime(_iso_dates(text), errors="coerce", format="ISO8601")
+    return pd.to_datetime(_iso_dates(text, month_first), errors="coerce", format="ISO8601")
 
 
 def parse_date(value: Any, *, end: bool = False) -> pd.Timestamp:
@@ -164,7 +188,7 @@ def parse_date(value: Any, *, end: bool = False) -> pd.Timestamp:
     return pd.Timestamp(parsed)
 
 
-def date_order(values: pd.Series) -> str | None:
+def date_order(values: pd.Series, *, month_first: bool = False) -> str | None:
     """Yılı sonda yazılmış tarihlerin okunduğu sıra (``GG.AA.YYYY`` / ``AA/GG/YYYY``); böyle bir yazım yoksa None."""
     if _is_number(values) or pd.api.types.is_datetime64_any_dtype(values):
         return None
@@ -172,7 +196,10 @@ def date_order(values: pd.Series) -> str | None:
     if not parts["year"].notna().any():
         return None
     separator = str(parts["separator"].dropna().iloc[0])
-    order = ("AA", "GG", "YYYY") if _is_month_first(parts) else ("GG", "AA", "YYYY")
+    evidence = _month_first_evidence(parts)
+    # Noktalı yazımda ay hiçbir zaman önce gelmez.
+    swapped = separator in "/-" and (month_first if evidence is None else evidence)
+    order = ("AA", "GG", "YYYY") if swapped else ("GG", "AA", "YYYY")
     return separator.join(order)
 
 
@@ -217,7 +244,7 @@ _COMMA_DECIMAL = _SIGN + r"(?:\d*,\d+|\d{1,3}(?:\.\d{3})+,\d+|\d{1,3}(?:\.\d{3})
 
 @dataclass(frozen=True)
 class ParsedNumbers:
-    """Sayıya çevrilmiş sütun. ``unclear``: ayırıcısı kanıt olmadan, varsayılanla yorumlanan hücreler."""
+    """Sayıya çevrilmiş sütun. ``unclear``: ayırıcısı kesin kanıt olmadan, varsayımla yorumlanan hücreler."""
 
     values: pd.Series
     unclear: pd.Series
@@ -282,13 +309,40 @@ def _as_comma(text: pd.Series) -> pd.Series:
     return text.str.replace(".", "", regex=False).str.replace(",", ".", regex=False)
 
 
+#: Sütundaki kesin değerler dosyanın geri kalanıyla çelişiyorsa ve belirsiz değerlerin onda birinden azsa
+#: (binlerce ``1.234`` arasında tek bir ``2.5``) bunlar yazım hatası sayılır, dosyanın yazımı geçerli olur.
+MIN_EVIDENCE_SHARE = 0.1
+
+
+def _decimal_for(scan: _NumberScan, rest: str | None, default: str) -> tuple[str, bool]:
+    """Sütundaki belirsiz değerlerin ondalık ayırıcısı ve bunun bir varsayım olup olmadığı.
+
+    ``rest``: dosyanın diğer sütunlarının tek yönlü kanıtı (yoksa veya karışıksa None).
+    """
+    point, comma, unclear = int(scan.point.sum()), int(scan.comma.sum()), int(scan.unclear.sum())
+    if point and comma:
+        if point == comma:
+            return rest or default, True
+        return ("." if point > comma else ","), True
+    if not point and not comma:
+        return (rest, False) if rest else (default, True)
+
+    own = "." if point else ","
+    # ';' ile ayrılmış dosya ondalık virgül kullanan bir ayarla yazılmıştır; ',' ayırıcısı böyle bir ipucu vermez.
+    other = rest or ("," if default == "," else own)
+    evidence = point + comma
+    if other == own or evidence >= unclear:
+        return own, False
+    return (other if evidence < unclear * MIN_EVIDENCE_SHARE else own), True
+
+
 def parse_numbers(
     frame: pd.DataFrame, columns: Iterable[str], default_decimal: str | None = None
 ) -> dict[str, ParsedNumbers]:
     """Sayı sütunlarını okur. Ondalık ayırıcı sütunun, yoksa dosyanın diğer sütunlarının kanıtıyla belirlenir.
 
-    Aynı sütunda iki yazım birden varsa tartışmasız değerler kendi yazımlarıyla okunur, ``1.234`` gibi belirsiz
-    olanlar boş bırakılır.
+    Aynı sütunda iki yazım birden varsa tartışmasız değerler kendi yazımlarıyla, ``1.234`` gibi belirsiz olanlar
+    çoğunluğun yazımıyla okunur ve ``unclear`` olarak işaretlenir (kurallar: ``_decimal_for``).
     """
     default = default_decimal or frame.attrs.get(DEFAULT_DECIMAL_ATTR, ".")
     result: dict[str, ParsedNumbers] = {}
@@ -300,29 +354,20 @@ def parse_numbers(
         else:
             scans[column] = _scan(frame[column])
 
-    file_point = any(bool(scan.point.any()) for scan in scans.values())
-    file_comma = any(bool(scan.comma.any()) for scan in scans.values())
+    has_point = {column: bool(scan.point.any()) for column, scan in scans.items()}
+    has_comma = {column: bool(scan.comma.any()) for column, scan in scans.items()}
     for column, scan in scans.items():
-        has_point, has_comma = bool(scan.point.any()), bool(scan.comma.any())
-        assumed = False
-        decimal: str | None
-        if has_point and has_comma:
-            decimal = None
-        elif has_point or has_comma:
-            decimal = "." if has_point else ","
-        elif file_point != file_comma:
-            decimal = "." if file_point else ","
-        else:
-            decimal, assumed = default, True
+        rest_point = any(found for other, found in has_point.items() if other != column)
+        rest_comma = any(found for other, found in has_comma.items() if other != column)
+        rest = None if rest_point == rest_comma else ("." if rest_point else ",")
+        decimal, assumed = _decimal_for(scan, rest, default)
 
         text = scan.text
         as_point, as_comma = scan.point, scan.comma
         if decimal == ".":
             as_point = as_point | scan.unclear
-        elif decimal == ",":
-            as_comma = as_comma | scan.unclear
         else:
-            text = text.where(~scan.unclear, np.nan)
+            as_comma = as_comma | scan.unclear
         if as_comma.any():
             text = text.where(~as_comma, _as_comma(text.where(as_comma)))
         if as_point.any():
@@ -331,7 +376,7 @@ def parse_numbers(
         if scan.native is not None:
             numbers = numbers.astype(float).where(scan.native.isna(), scan.native)
         unclear = scan.unclear if assumed else pd.Series(False, index=text.index)
-        result[column] = ParsedNumbers(numbers, unclear, decimal or ".")
+        result[column] = ParsedNumbers(numbers, unclear, decimal)
     return result
 
 

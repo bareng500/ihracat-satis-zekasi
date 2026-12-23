@@ -307,7 +307,8 @@ def test_account_problem_before_any_report_stops_the_run(config) -> None:
     llm.errors = {display(orchestrator, name): LLMSetupError("kimlik bilgisi bulunamadı") for name in names}
     with pytest.raises(LLMSetupError, match="kimlik"):
         asyncio.run(orchestrator.run_workflow("quarterly_forecast", PARAMS))
-    assert orchestrator.partial_outcome is None
+    partial = orchestrator.partial_outcome
+    assert partial.output_dir is None and not partial.has_reports  # yalnızca harcamayı göstermek için
     assert list(config.settings.reports_dir.iterdir()) == []  # boş çalıştırma dizini bırakılmaz
 
 
@@ -361,6 +362,24 @@ def test_cancelled_run_is_archived_with_the_finished_reports(config) -> None:
     assert len(partial.results) == 5
     (manifest,) = list_runs(config.settings.reports_dir)
     assert manifest["run_id"] == partial.run_id and manifest["interrupted"]
+
+
+def test_run_cancelled_during_synthesis_keeps_every_report(config) -> None:
+    orchestrator, llm = make_orchestrator(config)
+    llm.hanging = {display(orchestrator, "executive_summary")}
+
+    async def main() -> None:
+        task = asyncio.create_task(orchestrator.run_workflow("customer_360", PARAMS))
+        await asyncio.sleep(0.5)
+        task.cancel()
+        await task
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(main())
+    partial = orchestrator.partial_outcome
+    assert all(result.has_report for result in partial.results.values())
+    assert partial.synthesis.status == "failed" and "iptal edildi" in partial.synthesis.error
+    assert (Path(partial.output_dir) / "run.json").is_file()
 
 
 def test_reports_are_written_as_soon_as_an_agent_finishes(config) -> None:
@@ -518,6 +537,23 @@ def test_ask_with_empty_plan_uses_synthesizer(config) -> None:
     outcome = asyncio.run(orchestrator.ask("Önceki raporlara göre durum ne?", PARAMS))
     assert list(outcome.results) == ["executive_summary"]
     assert outcome.synthesis is None
+
+
+def test_ask_checks_the_data_before_the_planner(config, tmp_path: Path) -> None:
+    empty_plan = {"reasoning": "", "steps": [], "needs_synthesis": False}
+    data_dir = config.settings.data_dir
+    config.settings.data_dir = tmp_path / "bos"
+    orchestrator, llm = make_orchestrator(config, plan=empty_plan)
+    with pytest.raises(PreflightError, match="tablo bulunamadı"):
+        asyncio.run(orchestrator.ask("Soru", PARAMS))
+    assert llm.calls == []
+
+    # Arşivde rapor varsa soru güncel veri olmadan da yanıtlanabilir.
+    config.settings.data_dir = data_dir
+    asyncio.run(orchestrator.run_agent("credit_risk", PARAMS))
+    config.settings.data_dir = tmp_path / "bos"
+    outcome = asyncio.run(orchestrator.ask("Önceki rapor ne diyordu?", PARAMS))
+    assert list(outcome.results) == ["executive_summary"]
 
 
 def test_ask_with_unparsable_plan_falls_back(config) -> None:

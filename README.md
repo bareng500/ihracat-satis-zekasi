@@ -174,7 +174,8 @@ Tüm sunucular [MCP Python SDK](https://github.com/modelcontextprotocol/python-s
 | Katkı marjı | Brüt marj − lojistik maliyeti |
 
 **Tamamlanmamış dönemler:** Veri ayın ortasında bitiyorsa o ay tahmin, mevsimsellik ve anomali hesaplarına katılmaz;
-yarım ayın cirosu satışlarda düşüş gibi görünmez. Dışarıda bırakılan dönem araç sonucunda not olarak belirtilir.
+yarım ayın cirosu satışlarda düşüş gibi görünmez. Veri ayın ortasında başlıyorsa ilk ay için de aynısı geçerlidir.
+Dışarıda bırakılan dönem araç sonucunda not olarak belirtilir.
 
 **Yeni analiz araçlarının yöntemi:**
 

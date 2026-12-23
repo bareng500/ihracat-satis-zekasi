@@ -9,11 +9,12 @@ from export_intel.data.metrics import AGING_BUCKETS, UNDATED_BUCKET, open_receiv
 from export_intel.mcp_servers._common import (
     ExportMCPServer,
     apply_sales_filters,
+    attach_labels,
+    common_spellings,
     complete_periods,
     envelope,
     filter_values,
     margin_table,
-    match_key,
     parse_date,
     records,
     resolve_dimensions,
@@ -22,6 +23,7 @@ from export_intel.mcp_servers._common import (
     sales_with_costs,
     sort_frame,
     store,
+    unify_spellings,
 )
 
 mcp = ExportMCPServer(
@@ -65,15 +67,8 @@ def _as_of(value: str | None) -> pd.Timestamp:
 
 
 def _attach_customers(frame: pd.DataFrame, countries: list[str] | None) -> pd.DataFrame:
-    data_store = store()
-    if data_store.has("customers"):
-        customers = data_store.table("customers")
-        columns = [
-            c
-            for c in ("customer_id", "customer_name", "country", "credit_limit_usd", "payment_terms_days")
-            if c in customers.columns
-        ]
-        frame = frame.merge(customers[columns].drop_duplicates("customer_id"), on="customer_id", how="left")
+    columns = ("customer_name", "country", "credit_limit_usd", "payment_terms_days")
+    frame = attach_labels(frame, "customers", "customer_id", columns)
     return filter_values(frame, "country", countries)
 
 
@@ -166,16 +161,12 @@ def get_cost_structure(
     """Ürün birim maliyet yapısı: hammadde, işçilik, genel üretim gideri ve ambalaj bileşenlerinin
     ortalama değerleri ve payları; dönem başı ile dönem sonu arasındaki birim maliyet değişimi.
     Dönemler YYYY-MM biçimindedir."""
-    data_store = store()
-    costs = data_store.table("product_costs")
+    costs = store().table("product_costs")
     if start_period:
-        costs = costs[costs["period"] >= start_period]
+        costs = costs[costs["period"] >= str(parse_date(start_period).to_period("M"))]
     if end_period:
-        costs = costs[costs["period"] <= end_period]
-    if data_store.has("products"):
-        products = data_store.table("products")
-        label_columns = [c for c in ("product_id", "product_name", "product_category") if c in products.columns]
-        costs = costs.merge(products[label_columns].drop_duplicates("product_id"), on="product_id", how="left")
+        costs = costs[costs["period"] <= str(parse_date(end_period, end=True).to_period("M"))]
+    costs = attach_labels(costs, "products", "product_id", ("product_name", "product_category"))
     costs = filter_values(costs, "product_id", product_ids)
     costs = filter_values(costs, "product_category", product_categories)
     if costs.empty:
@@ -214,7 +205,8 @@ def get_budget_vs_actual(
     limit: int = 200,
 ) -> dict:
     """Bütçe/hedef ile gerçekleşen satışları karşılaştırır: hedef ciro, gerçekleşen ciro, sapma (USD ve %),
-    gerçekleşme oranı; bütçede hedef marj varsa gerçekleşen brüt marj ile karşılaştırma."""
+    gerçekleşme oranı; bütçede hedef marj varsa gerçekleşen brüt marj ile karşılaştırma. Bütçesi olmayan aylar
+    karşılaştırmaya katılmaz ve notlarda belirtilir."""
     data_store = store()
     budget = data_store.table("budget")
     start, end = parse_date(start_date).normalize(), parse_date(end_date, end=True).normalize()
@@ -227,14 +219,36 @@ def get_budget_vs_actual(
     for column in ("country", "product_category"):
         # Bütçede 'ALMANYA', satışta 'Almanya' yazılması aynı pazarı iki satıra bölmesin.
         if column in budget.columns and column in sales.columns:
-            names = {match_key(value): value for value in sales[column].dropna().unique()}
-            budget[column] = budget[column].map(lambda value, names=names: names.get(match_key(value), value))
+            spellings = common_spellings(sales[column])
+            budget[column] = unify_spellings(budget[column], spellings)
+            actual[column] = unify_spellings(actual[column], spellings)
+
+    # Bütçesi olmayan ayın satışı toplamda kalırsa gerçekleşme oranı olduğundan yüksek çıkar (kpi ile aynı kural).
+    budget_months = set(budget["period"].dropna())
+    unbudgeted = actual[~actual["period"].isin(budget_months)]
+    if not budget_months:
+        totals = {
+            "target_revenue_usd": None,
+            "actual_revenue_usd": unbudgeted["net_amount_usd"].sum(),
+            "achievement_pct": None,
+        }
+        return envelope(
+            {"totals": totals, "rows": []}, total_rows=0, notes=["Seçilen dönem için bütçe hedefi bulunamadı."]
+        )
+    actual = actual[actual["period"].isin(budget_months)].copy()
 
     # Bütçe tam aylar için yazılır; satışların tam kapsamadığı aylar gerçekleşmeyi olduğundan düşük gösterir.
     last_complete = complete_periods(sales["invoice_date"], "M", None, end_date).last
     incomplete = [start_month] if start > start_month.start_time else []
     incomplete += [month for month in pd.period_range(last_complete + 1, end_month, freq="M") if month not in incomplete]
+    incomplete = [month for month in incomplete if str(month) in budget_months]
     notes: list[str] = []
+    months = pd.period_range(start_month, end_month, freq="M").astype(str)
+    if missing := [month for month in months if month not in budget_months]:
+        notes.append(
+            f"Bütçesi olmayan aylar karşılaştırmaya katılmadı: {', '.join(missing)} "
+            f"(bu aylardaki satış: {unbudgeted['net_amount_usd'].sum():,.0f} USD)."
+        )
     if incomplete:
         notes.append(
             f"Satış verisi şu ayları tam kapsamıyor: {', '.join(str(month) for month in incomplete)}. Bütçe tam ay "

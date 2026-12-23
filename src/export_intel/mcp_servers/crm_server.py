@@ -8,6 +8,7 @@ import pandas as pd
 from export_intel.data.metrics import open_receivables
 from export_intel.mcp_servers._common import (
     ExportMCPServer,
+    attach_labels,
     envelope,
     filter_dates,
     filter_values,
@@ -75,14 +76,7 @@ def _rfm_segment(r: int, f: int) -> str:
 
 
 def _customer_labels(frame: pd.DataFrame) -> pd.DataFrame:
-    data_store = store()
-    if not data_store.has("customers"):
-        return frame
-    customers = data_store.table("customers")
-    columns = [c for c in ("customer_id", "customer_name", "country", "segment") if c in customers.columns]
-    existing = [c for c in columns if c != "customer_id" and c in frame.columns]
-    frame = frame.drop(columns=existing)
-    return frame.merge(customers[columns].drop_duplicates("customer_id"), on="customer_id", how="left")
+    return attach_labels(frame, "customers", "customer_id", ("customer_name", "country", "segment"))
 
 
 @mcp.tool()
@@ -237,6 +231,8 @@ def get_pipeline(
     opportunities = store().table("opportunities")
     if not include_closed and "status" in opportunities.columns:
         opportunities = opportunities[~match_keys(opportunities["status"]).isin(CLOSED_STATUSES)]
+    if "country" not in opportunities.columns:
+        opportunities = attach_labels(opportunities, "customers", "customer_id", ("country",))
     opportunities = filter_values(opportunities, "stage", stages)
     opportunities = filter_values(opportunities, "country", countries)
     opportunities = filter_dates(opportunities, "expected_close_date", close_start, close_end).copy()

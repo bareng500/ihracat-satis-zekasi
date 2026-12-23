@@ -50,6 +50,20 @@ def match_keys(values: pd.Series) -> pd.Series:
     return values.map(keys).astype(object).where(filled, "")
 
 
+def common_spellings(values: pd.Series) -> dict[str, Any]:
+    """Karşılaştırma anahtarı → sütunda en çok kullanılan yazım (`Almanya` / `ALMANYA` → `Almanya`)."""
+    spellings: dict[str, Any] = {}
+    for value in values.dropna().value_counts().index:
+        spellings.setdefault(match_key(value), value)
+    return spellings
+
+
+def unify_spellings(values: pd.Series, spellings: dict[str, Any]) -> pd.Series:
+    """Değerleri ``common_spellings`` sonucundaki yazımla değiştirir; bilinmeyen ve boş değerler aynı kalır."""
+    replacements = {value: spellings.get(match_key(value), value) for value in pd.unique(values.dropna())}
+    return values.map(replacements).astype(object)
+
+
 @contextmanager
 def collect_filter_notes() -> Iterator[list[str]]:
     """Blok içinde uygulanan filtrelerde veriyle eşleşmeyen değerlerin notlarını toplar.
@@ -92,12 +106,18 @@ def note_unmatched(column: str, unmatched: list[str], available: Iterable[Any]) 
 # ---------------------------------------------------------------------------
 
 
+def _require_column(frame: pd.DataFrame, column: str) -> None:
+    """Filtre istenen sütun yoksa hata verir: filtreyi yok saymak, tüm veriyi istenen ülkenin sonucu gibi gösterirdi."""
+    if column not in frame.columns:
+        raise ValueError(f"'{column}' filtresi uygulanamıyor: bu veride '{column}' sütunu yok. Filtre olmadan deneyin.")
+
+
 def filter_dates(
     frame: pd.DataFrame, column: str, start: str | None = None, end: str | None = None
 ) -> pd.DataFrame:
     """``start`` ≤ tarih ≤ ``end`` (bitiş günü dahil) filtresi uygular."""
-    if column not in frame.columns:
-        return frame
+    if start or end:
+        _require_column(frame, column)
     if start:
         frame = frame[frame[column] >= parse_date(start)]
     if end:
@@ -108,8 +128,9 @@ def filter_dates(
 def _value_mask(frame: pd.DataFrame, column: str, values: Iterable[str] | str | None) -> pd.Series | None:
     """İstenen değerlere uyan satırlar; uygulanacak filtre yoksa None. Eşleşmeyen değerler not edilir."""
     wanted = {match_key(item): item for item in as_list(values)}
-    if not wanted or column not in frame.columns:
+    if not wanted:
         return None
+    _require_column(frame, column)
     keys = match_keys(frame[column])
     # Tablo önceki bir filtreyle zaten boşaldıysa değerin veride olup olmadığı bilinemez.
     if len(frame):

@@ -30,12 +30,32 @@ mcp = ExportMCPServer(
 )
 
 
+#: Para birimi kodu boş satırların toplandığı ad.
+UNKNOWN_CURRENCY = "Belirtilmemiş"
+
+
 def _rates(currencies: list[str] | None, start_date: str | None, end_date: str | None) -> pd.DataFrame:
     rates = store().table("fx_rates")
     rates["currency"] = rates["currency"].astype(str).str.upper()
     rates = filter_values(rates, "currency", currencies)
     rates = filter_dates(rates, "date", start_date, end_date)
     return rates.sort_values("date")
+
+
+def _with_currency(frame: pd.DataFrame, records_name: str, notes: list[str]) -> pd.DataFrame:
+    """Para birimi kodlarını büyük harfe çevirir; sütun yoksa bütün tutarlar USD sayılır.
+
+    Kodu boş satırlar gruplamada düşüp toplamı ve payları sessizce bozmasın diye ayrı bir adla gösterilir.
+    """
+    if "currency" not in frame.columns:
+        return frame.assign(currency="USD")
+    codes = frame["currency"].astype("string").str.strip().str.upper().fillna("").astype(object)
+    blank = codes == ""
+    if blank.any():
+        notes.append(
+            f"{int(blank.sum())} {records_name} para birimi yazılmamış; tutarları '{UNKNOWN_CURRENCY}' satırında."
+        )
+    return frame.assign(currency=codes.mask(blank, UNKNOWN_CURRENCY))
 
 
 def _observations_per_year(dates: pd.Index) -> float:
@@ -122,12 +142,10 @@ def get_currency_exposure(start_date: str | None = None, end_date: str | None = 
     alacakların para birimi dağılımı. Maliyetlerin yerel para biriminde oluştuğu varsayımıyla doğal
     korunma (natural hedge) değerlendirmesinde kullanılır."""
     data_store = store()
-    sales = apply_sales_filters(data_store.sales(), start_date, end_date)
-    if "currency" not in sales.columns:
-        sales = sales.assign(currency="USD")
+    notes: list[str] = []
+    sales = _with_currency(apply_sales_filters(data_store.sales(), start_date, end_date), "satış satırında", notes)
     revenue = (
-        sales.assign(currency=sales["currency"].astype(str).str.upper())
-        .groupby("currency")
+        sales.groupby("currency")
         .agg(
             revenue_usd=("net_amount_usd", "sum"),
             invoice_count=("invoice_id", "nunique"),
@@ -142,12 +160,11 @@ def get_currency_exposure(start_date: str | None = None, end_date: str | None = 
     receivables_rows: list[dict] = []
     as_of = parse_date(end_date, end=True) if end_date else pd.Timestamp.today().normalize()
     if data_store.has("receivables"):
-        receivables = open_receivables(data_store.table("receivables"), as_of)
-        if "currency" not in receivables.columns:
-            receivables["currency"] = "USD"
+        receivables = _with_currency(
+            open_receivables(data_store.table("receivables"), as_of), "açık alacakta", notes
+        )
         open_by_currency = (
-            receivables.assign(currency=lambda f: f["currency"].astype(str).str.upper())
-            .groupby("currency")["open_usd"]
+            receivables.groupby("currency")["open_usd"]
             .sum()
             .reset_index()
             .sort_values("open_usd", ascending=False)
@@ -158,6 +175,7 @@ def get_currency_exposure(start_date: str | None = None, end_date: str | None = 
         {"revenue_by_currency": records(revenue, None), "open_receivables_by_currency": receivables_rows},
         period=f"{start_date or 'başlangıç'} → {end_date or 'son'}",
         receivables_as_of=as_of.date().isoformat(),
+        notes=notes,
     )
 
 
@@ -196,7 +214,8 @@ def get_fx_impact_on_revenue(
     if missing:
         raise ValueError(f"Kur etkisi analizi için satış tablosunda şu sütunlar gerekli: {', '.join(missing)}")
 
-    sales = sales.assign(currency=sales["currency"].astype(str).str.upper())
+    notes: list[str] = []
+    sales = _with_currency(sales, "satış satırında", notes)
     base_rates = _rates(None, base_start_date, base_end_date).groupby("currency")["rate_to_usd"].mean()
     base_rates.loc["USD"] = 1.0
 
@@ -215,7 +234,6 @@ def get_fx_impact_on_revenue(
     # toplamı bu para birimlerini içerip baz kurlu toplam içermez ve aradaki fark kur etkisi sanılır.
     has_base = grouped["base_rate"].notna()
     comparable = grouped[has_base]
-    notes = []
     totals = {
         "revenue_usd_actual": comparable["revenue_usd_actual"].sum(),
         "revenue_usd_at_base_rates": comparable["revenue_usd_at_base_rates"].sum(),

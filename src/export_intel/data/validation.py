@@ -25,7 +25,7 @@ import pandas as pd
 
 from export_intel.data.filters import match_keys
 from export_intel.data.metrics import sales_with_costs
-from export_intel.data.parsing import TableFormatError, date_order, parse_numbers
+from export_intel.data.parsing import TableFormatError, date_order, months_come_first, parse_numbers
 from export_intel.data.schema import REFERENCES, TABLES, TableSpec
 from export_intel.data.store import DataSchemaError, DataStore, normalize_table
 
@@ -151,8 +151,9 @@ def _column_checks(spec: TableSpec, raw: pd.DataFrame, frame: pd.DataFrame) -> l
                 )
             )
 
+    month_first = months_come_first(raw, spec.date_columns)
     for column in spec.date_columns:
-        if column in raw.columns and (order := date_order(raw[column])):
+        if column in raw.columns and (order := date_order(raw[column], month_first=month_first)):
             issues.append(
                 ValidationIssue("info", spec.name, f"'{column}' sütunundaki yılı sonda yazılmış tarihler {order} okundu.")
             )

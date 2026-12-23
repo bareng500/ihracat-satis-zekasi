@@ -13,9 +13,11 @@ from export_intel.data.filters import (
     apply_sales_filters,
     as_list,
     collect_filter_notes,
+    common_spellings,
     filter_dates,
     filter_values,
     match_key,
+    unify_spellings,
 )
 from export_intel.data.metrics import (
     UNDATED_BUCKET,
@@ -248,6 +250,35 @@ def test_unmatched_filter_values_are_explained() -> None:
     filter_values(frame, "country", ["Germany"])  # toplayıcı yokken not tutulmaz
 
 
+def test_filter_on_a_missing_column_is_an_error() -> None:
+    frame = pd.DataFrame({"customer_id": ["C1", "C2"]})
+    with pytest.raises(ValueError, match="'country' sütunu yok"):
+        filter_values(frame, "country", ["Almanya"])
+    with pytest.raises(ValueError, match="'invoice_date' sütunu yok"):
+        filter_dates(frame, "invoice_date", "2026-01-01")
+    assert len(filter_values(frame, "country", None)) == len(filter_dates(frame, "invoice_date")) == 2
+
+
+def test_spellings_are_unified_to_the_most_common_one() -> None:
+    spellings = common_spellings(pd.Series(["ALMANYA", "Almanya", "Almanya", None, "İtalya"]))
+    assert list(spellings.values()) == ["Almanya", "İtalya"]
+    unified = unify_spellings(pd.Series(["almanya", "ITALYA", "Japonya", None]), spellings)
+    assert unified.iloc[:3].tolist() == ["Almanya", "İtalya", "Japonya"] and pd.isna(unified.iloc[3])
+
+
+def test_store_reports_numbers_read_by_assumption(tmp_path) -> None:
+    _write(
+        tmp_path / "sales.csv",
+        "invoice_id;invoice_date;customer_id;product_id;country;quantity;net_amount_usd\n"
+        "I1;2026-01-05;C1;P1;Almanya;1.234;500\n",
+    )
+    data_store = DataStore(tmp_path)
+    assert data_store.reading_notes() == []
+    assert data_store.sales()["quantity"].tolist() == [1234]
+    (note,) = data_store.reading_notes()
+    assert note.startswith("sales.quantity: 1 değerin") and "validate-data" in note
+
+
 def test_apply_sales_filters_combines_conditions() -> None:
     frame = pd.DataFrame(
         {
@@ -445,6 +476,17 @@ def test_last_period_is_excluded_when_data_stops_mid_month() -> None:
 
     # Ayın son günleri tatile denk gelmiş olabilir.
     assert str(complete_periods(_daily("2025-01-01", "2026-03-27"), "M").last) == "2026-03"
+
+
+def test_first_period_is_excluded_when_data_starts_mid_month() -> None:
+    dates = _daily("2025-01-20", "2026-03-31")
+    window = complete_periods(dates, "M")
+    assert str(window.first) == "2025-02" and "2025-01-20" in window.notes[0]
+    assert str(complete_periods(dates, "Q").first) == "2025Q2"
+    assert str(complete_periods(dates, "M", "2024-06-01").first) == "2025-02"
+    assert str(complete_periods(dates, "M", "2025-06-01").first) == "2025-06"
+    assert complete_periods(_daily("2025-01-03", "2026-03-31"), "M").first is None  # yılbaşı tatili
+    assert complete_periods(_daily("2026-03-20", "2026-03-31"), "M").first is None  # tek dönem
 
 
 def test_monthly_stamped_data_is_complete() -> None:

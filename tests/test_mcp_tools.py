@@ -807,6 +807,178 @@ def test_products_missing_from_the_last_snapshot_are_out_of_stock(make_store) ->
     assert any("1 ürün-depo kaydı" in note for note in result["meta"]["notes"])
 
 
+def test_last_snapshot_ignores_future_dates_and_same_day_repeats(make_store) -> None:
+    make_store(
+        {
+            "sales": [_sale("I1", "2026-03-15", "C1", "P1", 90, 900.0)],
+            "inventory": [
+                {"snapshot_date": "2026-03-31 08:00", "product_id": "P1", "warehouse": "A", "on_hand_qty": 20},
+                {"snapshot_date": "2026-03-31 18:00", "product_id": "P1", "warehouse": "A", "on_hand_qty": 12},
+                {"snapshot_date": "2026-03-31 08:00", "product_id": "P2", "warehouse": "A", "on_hand_qty": 7},
+                {"snapshot_date": "2062-03-31 08:00", "product_id": "P1", "warehouse": "A", "on_hand_qty": 999},
+            ],
+        }
+    )
+    stock = unwrap(inventory.get_inventory_levels())
+    assert {row["product_id"]: row["on_hand_qty"] for row in stock} == {"P1": 12, "P2": 7}
+    coverage = {row["product_id"]: row for row in unwrap(inventory.get_stock_coverage(lookback_days=90))["rows"]}
+    assert coverage["P1"]["avg_daily_sales_qty"] == pytest.approx(1.0)
+
+
+def test_receivable_filter_uses_the_customer_country(make_store) -> None:
+    row = {"invoice_date": "2026-01-01", "due_date": "2026-02-01", "amount_usd": 100.0}
+    receivables = [
+        {"invoice_id": "I1", "customer_id": "C1", "country": "DE", **row},
+        {"invoice_id": "I2", "customer_id": "C2", "country": "FR", **row},
+    ]
+    customers = [
+        {"customer_id": "C1", "customer_name": "Acme", "country": "Almanya"},
+        {"customer_id": "C2", "customer_name": "Globex", "country": "Fransa"},
+    ]
+    make_store({"receivables": receivables, "customers": customers})
+    aging = unwrap(finance.get_receivables_aging(countries=["Almanya"]))
+    assert aging["totals_by_bucket"]["total_open_usd"] == pytest.approx(100.0)
+
+    # Ülke bilgisi hiçbir yerde yoksa filtre sessizce yok sayılmaz.
+    make_store({"receivables": [{"invoice_id": "I1", "customer_id": "C1", **row}]})
+    with pytest.raises(ValueError, match="'country' filtresi uygulanamıyor"):
+        finance.get_receivables_aging(countries=["Almanya"])
+
+
+def test_pipeline_country_comes_from_customers(make_store) -> None:
+    make_store(
+        {
+            "opportunities": [
+                {"opportunity_id": "O1", "customer_id": "C1", "stage": "teklif", "expected_value_usd": 100.0},
+                {"opportunity_id": "O2", "customer_id": "C2", "stage": "teklif", "expected_value_usd": 900.0},
+            ],
+            "customers": [
+                {"customer_id": "C1", "customer_name": "Acme", "country": "Almanya"},
+                {"customer_id": "C2", "customer_name": "Globex", "country": "Fransa"},
+            ],
+        }
+    )
+    totals = unwrap(crm.get_pipeline(countries=["Almanya"]))["totals"]
+    assert totals["open_opportunities"] == 1 and totals["pipeline_value_usd"] == pytest.approx(100.0)
+
+
+def test_months_without_a_budget_are_left_out(make_store) -> None:
+    make_store(
+        {
+            "sales": [
+                _sale("I0", "2025-12-10", "C1", "P1", 1, 500.0),
+                _sale("I1", "2026-01-10", "C1", "P1", 1, 900.0),
+                _sale("I2", "2026-02-10", "C1", "P1", 1, 1200.0),
+            ],
+            "budget": [{"period": f"2026-0{month}", "target_revenue_usd": 1000.0} for month in (1, 2)],
+        }
+    )
+    result = finance.get_budget_vs_actual("2025-12-01", "2026-02-28", group_by=["month"])
+    data = unwrap(result)
+    assert data["totals"]["achievement_pct"] == pytest.approx(105.0)
+    assert {row["period"] for row in data["rows"]} == {"2026-01", "2026-02"}
+    (note,) = result["meta"]["notes"]
+    assert "2025-12" in note and "500 USD" in note
+
+    empty = finance.get_budget_vs_actual("2025-12-01", "2025-12-31")
+    assert unwrap(empty) == {
+        "totals": {"target_revenue_usd": None, "actual_revenue_usd": 500.0, "achievement_pct": None}, "rows": [],
+    }
+
+
+def test_requested_group_includes_every_spelling(make_store) -> None:
+    make_store(
+        {
+            "sales": [
+                *_monthly_sales("P1", "2025-01", 12),
+                _sale("fark", "2025-12-28", "C1", "P1", 1, 60.0, country="ALMANYA"),
+            ]
+        }
+    )
+    (row,) = unwrap(analytics.forecast_sales(horizon=1, group_by="country", group_values=["almanya"], method="naive"))
+    assert row["group"] == "Almanya" and row["history_periods"] == 12
+    assert row["history"][-1]["value"] == pytest.approx(360.0)
+    (seasonality,) = unwrap(analytics.analyze_seasonality(group_by="country", group_values=["ALMANYA"]))
+    assert seasonality["months_of_history"] == 12
+
+
+def test_abc_xyz_months_follow_the_data(make_store) -> None:
+    sales = [_sale(f"I{month}", f"2026-{month:02d}-10", "C1", "P1", 10, 100.0) for month in (1, 2, 3, 4)]
+    make_store({"sales": [*sales, _sale("hatalı", "2062-01-10", "C1", "P1", 10, 100.0)]})
+    for arguments in ({}, {"start_date": "2025", "end_date": "2026"}):
+        data = unwrap(analytics.classify_abc_xyz(**arguments))
+        assert data["summary"]["months"] == 4, arguments
+        assert data["rows"][0]["class"] == "AX" and data["rows"][0]["avg_monthly_qty"] == pytest.approx(10.0)
+        assert data["rows"][0]["revenue_usd"] == pytest.approx(400.0)
+
+
+def test_cost_structure_accepts_dates_and_years(make_store) -> None:
+    periods = {"2024-12": 5.0, "2025-01": 10.0, "2025-12": 12.0, "2026-01": 50.0}
+    make_store(
+        {
+            "product_costs": [
+                {"product_id": "P1", "product_name": "eski ad", "period": period, "unit_cost_usd": cost}
+                for period, cost in periods.items()
+            ],
+            "products": [{"product_id": "P1", "product_name": "Vana", "product_category": "Vana"}],
+        }
+    )
+    (row,) = unwrap(finance.get_cost_structure(start_period="2025-01-01", end_period="2025", product_categories=["vana"]))
+    assert (row["first_period"], row["last_period"]) == ("2025-01", "2025-12")
+    assert row["product_name"] == "Vana" and row["unit_cost_change_pct"] == pytest.approx(20.0)
+
+
+def test_cost_column_in_the_sales_file_does_not_collide(make_store) -> None:
+    make_store(
+        {
+            "sales": [_sale("I1", "2026-01-10", "C1", "P1", 2, 200.0, unit_cost_usd=1.0)],
+            "product_costs": [{"product_id": "P1", "period": "2026-01", "unit_cost_usd": 60.0}],
+        }
+    )
+    totals = unwrap(finance.get_product_margins())["totals"]
+    assert totals["cogs_usd"] == pytest.approx(120.0)
+
+
+def test_blank_currencies_stay_in_the_totals(make_store) -> None:
+    make_store(
+        {
+            "sales": [
+                _sale("I1", "2026-01-10", "C1", "P1", 1, 100.0, currency="eur", net_amount=90.0),
+                _sale("I2", "2026-01-11", "C1", "P1", 1, 300.0, currency=None, net_amount=300.0),
+            ],
+            "fx_rates": [{"date": "2025-01-10", "currency": "EUR", "rate_to_usd": 1.0}],
+        }
+    )
+    result = fx.get_currency_exposure()
+    shares = {row["currency"]: row["revenue_share_pct"] for row in unwrap(result)["revenue_by_currency"]}
+    assert shares == {"Belirtilmemiş": 75.0, "EUR": 25.0}
+    assert any("1 satış satırında para birimi yazılmamış" in note for note in result["meta"]["notes"])
+    impact = unwrap(fx.get_fx_impact_on_revenue("2026-01-01", "2026-01-31", "2025-01-01", "2025-01-31"))
+    assert impact["totals"]["revenue_usd_without_base_rate"] == pytest.approx(300.0)
+
+
+def test_product_without_hs_code_does_not_match_everything(make_store) -> None:
+    make_store(
+        {
+            "products": [
+                {"product_id": "P1", "product_name": "Vana", "product_category": "Vana", "hs_code": "84818099"},
+                {"product_id": "P9", "product_name": "Yeni", "product_category": "Vana", "hs_code": None},
+            ],
+            "tariffs": [{"hs_code": "848180", "destination_country": "Irak", "mfn_rate_pct": 5.0}],
+            "trade_restrictions": [
+                {"country": "Irak", "restriction_type": "lisans", "description": "Vana lisansı", "hs_code_prefix": "8481"},
+                {"country": "Irak", "restriction_type": "yaptırım", "description": "Genel", "hs_code_prefix": None},
+            ],
+        }
+    )
+    tariffs = trade.get_tariff_rates(product_ids=["P9"])
+    assert unwrap(tariffs) == [] and "P9" in tariffs["meta"]["notes"][0]
+    restrictions = trade.check_trade_restrictions(countries=["Irak"], product_ids=["P9"])
+    assert [row["restriction_type"] for row in unwrap(restrictions)] == ["yaptırım"]
+    assert any("P9" in note for note in restrictions["meta"]["notes"])
+    assert len(unwrap(trade.get_tariff_rates())) == 1
+
+
 def test_volatility_is_annualized_by_observation_frequency(make_store) -> None:
     rates = [1.0, 1.1, 1.0, 1.1, 1.0, 1.1]
     days = pd.date_range("2026-01-31", periods=6, freq="ME")

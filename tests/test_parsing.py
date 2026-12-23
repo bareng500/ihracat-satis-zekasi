@@ -9,6 +9,7 @@ from export_intel.data import DataStore
 from export_intel.data.parsing import (
     TableFormatError,
     date_order,
+    months_come_first,
     parse_date,
     parse_numbers,
     to_datetimes,
@@ -84,6 +85,30 @@ def test_date_order_is_reported() -> None:
     assert date_order(pd.Series([1.0])) is None
 
 
+def test_date_order_is_shared_between_columns() -> None:
+    frame = pd.DataFrame({"invoice_date": ["03/25/2026", "03/05/2026"], "paid_date": ["04/05/2026", None]})
+    assert months_come_first(frame, ["invoice_date", "paid_date", "yok"])
+    paid = to_datetimes(frame["paid_date"], month_first=True)
+    assert paid.iloc[0] == pd.Timestamp("2026-04-05")  # tek başına okunsaydı 4 Mayıs olurdu
+    assert date_order(frame["paid_date"], month_first=True) == "AA/GG/YYYY"
+    # Sütunun kendi kanıtı ve noktalı yazım diğer sütunlardan önce gelir.
+    assert to_datetimes(pd.Series(["25/04/2026"]), month_first=True).iloc[0] == pd.Timestamp("2026-04-25")
+    assert to_datetimes(pd.Series(["04.05.2026"]), month_first=True).iloc[0] == pd.Timestamp("2026-05-04")
+    # Sütunlar birbiriyle çelişiyorsa sıra taşınmaz.
+    frame["due_date"] = ["25/04/2026", None]
+    assert not months_come_first(frame, ["invoice_date", "paid_date", "due_date"])
+
+
+def test_store_reads_all_dates_of_a_file_in_the_same_order(tmp_path) -> None:
+    (tmp_path / "receivables.csv").write_text(
+        "invoice_id,customer_id,invoice_date,due_date,amount_usd,paid_date\n"
+        "I1,C1,03/25/2026,05/04/2026,100.0,04/05/2026\n",
+        encoding="utf-8",
+    )
+    row = DataStore(tmp_path).table("receivables").iloc[0]
+    assert (row["due_date"], row["paid_date"]) == (pd.Timestamp("2026-05-04"), pd.Timestamp("2026-04-05"))
+
+
 def test_period_spellings() -> None:
     values = pd.Series(["2026-3", "03.2026", "202603", "Mart 2026", "Mar-2026", "05.03.2026", "2026", "13.2026"])
     result = to_period_strings(values)
@@ -130,8 +155,32 @@ def test_number_decorations() -> None:
     assert _numbers("1.000 €", "50 TL") == [None, None]
 
 
-def test_conflicting_separators_leave_unclear_values_empty() -> None:
-    assert _numbers("12,5", "12.5", "1.234") == [12.5, 12.5, None]
+def _parsed(column: str, default: str = ".", **columns: list[str]):
+    return parse_numbers(pd.DataFrame(columns), list(columns), default)[column]
+
+
+def test_conflicting_separators_follow_the_majority_and_are_flagged() -> None:
+    parsed = _parsed("x", x=["10,5", "7,25", "0.5", "1.234"])
+    assert parsed.values.tolist() == [10.5, 7.25, 0.5, 1234]
+    assert parsed.unclear.tolist() == [False, False, False, True]
+    tie = _parsed("x", x=["12,5", "12.5", "1.234"], y=["3,5", "", ""])
+    assert tie.values.tolist() == [12.5, 12.5, 1234] and tie.unclear.any()
+
+
+def test_one_stray_value_does_not_change_the_whole_column() -> None:
+    quantities = [*["1.234"] * 20, "2.5"]
+    amounts = ["12.345,60"] * 21
+    for parsed in (_parsed("quantity", quantity=quantities, amount=amounts), _parsed("quantity", ",", quantity=quantities)):
+        assert parsed.values.tolist() == [1234.0] * 20 + [2.5]
+        assert int(parsed.unclear.sum()) == 20
+    # Az sayıda değerde hangisinin hata olduğu bilinemez: sütunun yazımı korunur ama uyarı verilir.
+    few = _parsed("quantity", quantity=["1.234", "12.500", "2.5"], amount=["12.345,60"] * 3)
+    assert few.values.tolist() == [1.234, 12.5, 2.5] and int(few.unclear.sum()) == 2
+
+
+def test_column_with_its_own_clear_format_is_not_flagged() -> None:
+    parsed = _parsed("rate", rate=["1.0834", "1.083", "0.92"], amount=["1.234,56"] * 3)
+    assert parsed.values.tolist() == [1.0834, 1.083, 0.92] and not parsed.unclear.any()
 
 
 def test_separator_evidence_is_shared_between_columns() -> None:

@@ -13,11 +13,13 @@ from export_intel.mcp_servers._common import (
     PeriodWindow,
     apply_sales_filters,
     as_list,
+    common_spellings,
     complete_periods,
     envelope,
     match_key,
+    match_keys,
     note_unmatched,
-    parse_date,
+    past_dates,
     records,
     run_server,
     safe_ratio,
@@ -162,15 +164,18 @@ def _forecast_one(series: pd.Series, horizon: int, season: int, method: str, cod
     }
 
 
-def _groups(frame: pd.DataFrame, column: str, value_column: str, group_values: list[str] | None, max_groups: int) -> list[str]:
-    wanted = as_list(group_values)
+def _groups(
+    frame: pd.DataFrame, column: str, value_column: str, group_values: list[str] | None, max_groups: int
+) -> list[tuple[str, pd.DataFrame]]:
+    """Analiz edilecek gruplar ve satırları. İstenen bir ad, verideki bütün yazımlarıyla (`Almanya` / `ALMANYA`) alınır."""
+    wanted = {match_key(item): item for item in as_list(group_values)}
     if wanted:
-        names = frame[column].dropna().astype(str).unique()
-        known = {match_key(name): name for name in names}
-        note_unmatched(column, [item for item in wanted if match_key(item) not in known], names)
-        return [known[match_key(item)] for item in wanted if match_key(item) in known]
+        keys = match_keys(frame[column])
+        spellings = common_spellings(frame[column])
+        note_unmatched(column, [item for key, item in wanted.items() if key not in spellings], spellings.values())
+        return [(str(spellings[key]), frame[keys == key]) for key in wanted if key in spellings]
     totals = frame.groupby(column)[value_column].sum().sort_values(ascending=False)
-    return totals.head(max_groups).index.astype(str).tolist()
+    return [(str(name), frame[frame[column] == name]) for name in totals.head(max_groups).index]
 
 
 def _seasonal_indices(series: pd.Series) -> tuple[list[dict], str]:
@@ -234,8 +239,7 @@ def forecast_sales(
         column = GROUP_COLUMNS[group_by]
         if column not in frame.columns:
             raise ValueError(f"Satış verisinde '{column}' sütunu yok.")
-        for group in _groups(frame, column, value_column, group_values, max_groups):
-            subset = frame[frame[column].astype(str) == group]
+        for group, subset in _groups(frame, column, value_column, group_values, max_groups):
             series = _period_series(subset, value_column, frequency, window)
             if len(series) < 3:
                 results.append({"group": group, "skipped": "Yetersiz geçmiş veri (<3 dönem)"})
@@ -278,10 +282,7 @@ def analyze_seasonality(
         targets = [("Toplam", frame)]
     else:
         column = GROUP_COLUMNS[group_by]
-        targets = [
-            (group, frame[frame[column].astype(str) == group])
-            for group in _groups(frame, column, value_column, group_values, max_groups)
-        ]
+        targets = _groups(frame, column, value_column, group_values, max_groups)
 
     window = _window("month", start_date, end_date)
     results = []
@@ -663,7 +664,7 @@ def classify_abc_xyz(
     """Ürün portföyünün ABC-XYZ sınıflaması. ABC: ürünler ciroya (veya miktara) göre büyükten küçüğe sıralanır;
     kümülatif payın ilk a_threshold_pct'lik (varsayılan %80) kısmını oluşturan ürünler A, b_threshold_pct'ye
     (%95) kadar olanlar B, kalanlar C. XYZ: aylık satış miktarının değişim katsayısı (CV = standart sapma /
-    ortalama; satış olmayan aylar 0 sayılır): CV ≤ x_max_cv X (istikrarlı), ≤ y_max_cv Y (dalgalı), üstü Z
+    ortalama; satış olmayan aylar 0 sayılır, tamamlanmamış aylar katılmaz): CV ≤ x_max_cv X (istikrarlı), ≤ y_max_cv Y (dalgalı), üstü Z
     (düzensiz). Sınıf matrisi (ürün sayısı, ciro payı ve önerilen stok/tedarik politikası) ile ürün listesi döner.
     Stok politikası, emniyet stoğu ve portföy sadeleştirme kararları için kullanılır; XYZ için en az 3 ay gerekir."""
     if not 0 < a_threshold_pct < b_threshold_pct <= 100:
@@ -675,11 +676,19 @@ def classify_abc_xyz(
 
     frame = apply_sales_filters(store().sales(), start_date, end_date, countries, product_categories)
     frame = frame[frame["invoice_date"].notna()]
+    data_dates = past_dates(store().sales()["invoice_date"])
+    if not end_date:
+        # Yanlış yazılmış ileri tarihli tek bir fatura (ör. 2062) döneme yüzlerce satışsız ay eklemesin.
+        frame = frame[frame["invoice_date"] <= data_dates.max()]
     if frame.empty:
         return envelope({"summary": {}, "matrix": [], "rows": []}, notes=["Seçilen filtrelerle satış bulunamadı."])
 
-    first = parse_date(start_date).to_period("M") if start_date else frame["invoice_date"].min().to_period("M")
-    last = parse_date(end_date).to_period("M") if end_date else frame["invoice_date"].max().to_period("M")
+    # Aylık değişkenlik yalnızca verinin kapsadığı tam aylarla ölçülür; veri dışındaki aylar 0 satış sayılmaz.
+    window = _window("month", start_date, end_date)
+    first = (data_dates if start_date else frame["invoice_date"]).min().to_period("M")
+    if window.first is not None:
+        first = max(first, window.first)
+    last = max(window.last, first)
     months = [str(period) for period in pd.period_range(first, last, freq="M")]
     monthly = (
         frame.assign(_month=frame["invoice_date"].dt.to_period("M").astype(str))
@@ -712,7 +721,7 @@ def classify_abc_xyz(
     table["avg_monthly_qty"] = mean
     table["demand_cv"] = quantities.std(axis=1, ddof=0) / mean.where(mean > 0)
     table["active_months"] = (quantities > 0).sum(axis=1)
-    notes = [f"Dönem: {months[0]} → {months[-1]} ({len(months)} ay); CV hesabında satış olmayan aylar 0 sayıldı."]
+    notes = [f"Dönem: {months[0]} → {months[-1]} ({len(months)} ay); CV hesabında satış olmayan aylar 0 sayıldı.", *window.notes]
     if len(months) >= 3:
         table["xyz_class"] = np.select(
             [table["demand_cv"].isna(), table["demand_cv"] <= x_max_cv, table["demand_cv"] <= y_max_cv],

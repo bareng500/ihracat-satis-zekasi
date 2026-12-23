@@ -6,9 +6,11 @@ import pandas as pd
 
 from export_intel.mcp_servers._common import (
     ExportMCPServer,
+    attach_labels,
     envelope,
     filter_values,
     parse_date,
+    past_dates,
     records,
     run_server,
     safe_ratio,
@@ -28,10 +30,11 @@ def _latest_snapshot(as_of_date: str | None) -> tuple[pd.DataFrame, pd.Timestamp
     """Her deponun ``as_of`` tarihindeki son stok görüntüsü.
 
     Görüntüler tam sayılır: deponun son görüntüsünde yer almayan ürün o depoda stoksuzdur. Ürünün daha eski bir
-    görüntüdeki miktarı kullanılsaydı tükenmiş ürünler stokta görünürdü.
+    görüntüdeki miktarı kullanılsaydı tükenmiş ürünler stokta görünürdü. Aynı gün birden fazla kayıt alınmışsa ürünün
+    en son saatteki kaydı geçerlidir; stok iki kez sayılmaz.
     """
     inventory = store().table("inventory")
-    as_of = parse_date(as_of_date, end=True) if as_of_date else inventory["snapshot_date"].max()
+    as_of = parse_date(as_of_date, end=True) if as_of_date else past_dates(inventory["snapshot_date"]).max()
     if pd.isna(as_of):
         raise ValueError("Stok tablosunda geçerli görüntü tarihi yok.")
     inventory = inventory[inventory["snapshot_date"] < as_of.normalize() + pd.Timedelta(days=1)]
@@ -45,7 +48,9 @@ def _latest_snapshot(as_of_date: str | None) -> tuple[pd.DataFrame, pd.Timestamp
     else:
         latest_date = pd.Series(dates.max(), index=inventory.index)
         keys = inventory["product_id"].astype(str)
-    latest = inventory[dates == latest_date].copy()
+    latest = inventory[dates == latest_date]
+    moments = latest["snapshot_date"]
+    latest = latest[moments == moments.groupby(keys.loc[latest.index]).transform("max")].copy()
     reserved = latest["reserved_qty"].fillna(0) if "reserved_qty" in latest.columns else 0
     latest["available_qty"] = latest["on_hand_qty"].fillna(0) - reserved
 
@@ -57,11 +62,7 @@ def _latest_snapshot(as_of_date: str | None) -> tuple[pd.DataFrame, pd.Timestamp
 
 
 def _product_labels(frame: pd.DataFrame) -> pd.DataFrame:
-    if not store().has("products"):
-        return frame
-    products = store().table("products")
-    columns = [c for c in ("product_id", "product_name", "product_category") if c in products.columns]
-    return frame.merge(products[columns].drop_duplicates("product_id"), on="product_id", how="left")
+    return attach_labels(frame, "products", "product_id", ("product_name", "product_category"))
 
 
 def _daily_demand(as_of: pd.Timestamp, lookback_days: int) -> pd.Series:

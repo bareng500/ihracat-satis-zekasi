@@ -21,12 +21,14 @@ from export_intel.data.filters import (
     apply_sales_filters,
     as_list,
     collect_filter_notes,
+    common_spellings,
     current_filter_notes,
     filter_dates,
     filter_values,
     match_key,
     match_keys,
     note_unmatched,
+    unify_spellings,
 )
 from export_intel.data.metrics import margin_table, pct_change, safe_ratio, sales_with_costs, summarize_sales
 from export_intel.data.parsing import parse_date
@@ -45,7 +47,9 @@ __all__ = [
     "add_period",
     "apply_sales_filters",
     "as_list",
+    "attach_labels",
     "clean",
+    "common_spellings",
     "complete_periods",
     "envelope",
     "filter_dates",
@@ -65,6 +69,7 @@ __all__ = [
     "sales_with_costs",
     "store",
     "summarize_sales",
+    "unify_spellings",
 ]
 
 logger = logging.getLogger(__name__)
@@ -132,6 +137,20 @@ def store() -> DataStore:
 
 def reports_dir() -> Path:
     return _REPORTS_DIR
+
+
+def attach_labels(frame: pd.DataFrame, table: str, key: str, columns: Iterable[str]) -> pd.DataFrame:
+    """Ana tablodaki ad, ülke, kategori gibi sütunları ``key`` üzerinden ekler; tablo yoksa çerçeve aynı kalır.
+
+    Çerçevede aynı adda bir sütun varsa ana tablodaki geçerli olur. Çakışan sütunlar birleştirmede ``country_x`` gibi
+    adlar alır ve sonraki filtre ve gruplamalar sütunu bulamazdı.
+    """
+    if not store().has(table):
+        return frame
+    source = store().table(table)
+    present = [column for column in columns if column in source.columns]
+    frame = frame.drop(columns=[column for column in present if column in frame.columns])
+    return frame.merge(source[[key, *present]].drop_duplicates(key), on=key, how="left")
 
 
 def build_parser(name: str) -> argparse.ArgumentParser:

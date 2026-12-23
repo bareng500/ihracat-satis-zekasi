@@ -9,7 +9,14 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from export_intel.data.parsing import TableFormatError, parse_numbers, read_csv, to_datetimes, to_period_strings
+from export_intel.data.parsing import (
+    TableFormatError,
+    months_come_first,
+    parse_numbers,
+    read_csv,
+    to_datetimes,
+    to_period_strings,
+)
 from export_intel.data.schema import TABLES, TableSpec
 from export_intel.privacy import PrivacyPolicy
 
@@ -24,6 +31,10 @@ class DataNotAvailableError(LookupError):
 
 class DataSchemaError(ValueError):
     """Tabloda zorunlu sütunlar eksik olduğunda fırlatılır."""
+
+
+#: Ondalık ayırıcısı varsayılan sütunların ``DataFrame.attrs`` içindeki anahtarı: sütun → (değer sayısı, ayırıcı).
+ASSUMED_DECIMALS_ATTR = "assumed_decimals"
 
 
 def _id_text(values: pd.Series) -> pd.Series:
@@ -45,9 +56,10 @@ def normalize_table(frame: pd.DataFrame, spec: TableSpec, *, source: Path | None
         raise DataSchemaError(f"'{spec.name}' tablosunda zorunlu sütunlar eksik: {', '.join(missing)}{location}")
 
     frame = frame.copy(deep=False)
+    month_first = months_come_first(frame, spec.date_columns)
     for column in spec.date_columns:
         if column in frame.columns:
-            frame[column] = to_datetimes(frame[column])
+            frame[column] = to_datetimes(frame[column], month_first=month_first)
     for column in spec.period_columns:
         if column in frame.columns:
             frame[column] = to_period_strings(frame[column])
@@ -55,8 +67,12 @@ def normalize_table(frame: pd.DataFrame, spec: TableSpec, *, source: Path | None
         if column in frame.columns:
             frame[column] = _id_text(frame[column])
     numeric = [column for column in spec.numeric_columns if column in frame.columns]
+    assumed: dict[str, tuple[int, str]] = {}
     for column, parsed in parse_numbers(frame, numeric).items():
         frame[column] = parsed.values
+        if count := int(parsed.unclear.sum()):
+            assumed[column] = (count, parsed.decimal)
+    frame.attrs[ASSUMED_DECIMALS_ATTR] = assumed
     return frame
 
 
@@ -73,6 +89,7 @@ class DataStore:
         self.privacy = privacy or PrivacyPolicy()
         self._cache: dict[str, pd.DataFrame] = {}
         self._enriched_sales: pd.DataFrame | None = None
+        self._reading_notes: dict[str, list[str]] = {}
         # MCP SDK 2.x senkron araçları iş parçacıklarında eşzamanlı çalıştırır; ilk yükleme tek seferde yapılır.
         self._lock = threading.RLock()
 
@@ -118,6 +135,11 @@ class DataStore:
             frame = self._enriched_sales
         return frame.copy(deep=False)
 
+    def reading_notes(self) -> list[str]:
+        """Şimdiye kadar okunan tablolarda varsayımla yorumlanan sayıların uyarıları."""
+        with self._lock:
+            return [note for name in sorted(self._reading_notes) for note in self._reading_notes[name]]
+
     def _spec(self, name: str) -> TableSpec:
         try:
             return TABLES[name]
@@ -161,6 +183,11 @@ class DataStore:
     def _load(self, name: str) -> pd.DataFrame:
         spec = self._spec(name)
         frame = normalize_table(self.read_raw(name), spec)
+        self._reading_notes[name] = [
+            f"{name}.{column}: {count} değerin binlik mi ondalık mı yazıldığı belirsiz; ondalık ayırıcı '{decimal}' "
+            "varsayıldı. Rakamları kullanmadan önce `export-intel validate-data` çıktısını inceleyin."
+            for column, (count, decimal) in frame.attrs.pop(ASSUMED_DECIMALS_ATTR, {}).items()
+        ]
         if self.privacy.active:
             frame = self.privacy.apply(frame, protected=spec.schema_columns)
         return frame

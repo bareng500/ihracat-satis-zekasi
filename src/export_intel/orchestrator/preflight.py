@@ -74,15 +74,18 @@ def check_data(
         )
 
     with collect_filter_notes() as notes:
-        filtered = apply_sales_filters(
-            sales,
-            start_date=start,
-            end_date=end,
-            countries=params.countries,
-            product_categories=params.product_categories,
-            customer_ids=params.customer_ids,
-        )
-    warnings = list(notes)
+        try:
+            filtered = apply_sales_filters(
+                sales,
+                start_date=start,
+                end_date=end,
+                countries=params.countries,
+                product_categories=params.product_categories,
+                customer_ids=params.customer_ids,
+            )
+        except ValueError as exc:
+            raise PreflightError(str(exc)) from exc
+    warnings = [*store.reading_notes(), *notes]
     if filtered.empty:
         warnings.append("Seçilen dönem ve filtrelerle eşleşen satış kaydı yok.")
     return warnings
