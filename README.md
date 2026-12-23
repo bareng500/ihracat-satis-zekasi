@@ -779,7 +779,7 @@ Yalnızca elle başlatılır; push veya pull request ile çalışmaz.
 
 1. [Claude Console](https://platform.claude.com/) üzerinden bu test için ayrı bir API anahtarı oluşturun. Anahtarı
    [harcama sınırı](https://platform.claude.com/docs/en/manage-claude/workspaces#setting-workspace-limits) olan ayrı bir
-   çalışma alanında (workspace) açarsanız harcama o sınırı geçemez.
+   çalışma alanında (workspace) açın; `--max-cost` yalnızca bir tahmine göre durdurur.
 2. Depoda **Settings → Secrets and variables → Actions → New repository secret** ile `ANTHROPIC_API_KEY` adıyla ekleyin.
 3. **Actions → Canlı API testi (ücretli) → Run workflow** ile ajanı ve harcama sınırını (varsayılan 2 USD) seçip başlatın.
 
