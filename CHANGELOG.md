@@ -3,6 +3,44 @@
 Bu dosya projedeki önemli değişiklikleri listeler. Sürümler [Anlamsal Sürümleme](https://semver.org/lang/tr/)
 kurallarını izler.
 
+## [0.5.0] — 2026-12-23
+
+### Güvenlik
+
+- **HTTP MCP sunucularına kimlik doğrulama:** Önceki sürümlerde `--host 0.0.0.0` ile yayınlanan bir sunucunun
+  verilerini ağdaki herkes okuyabiliyordu. Artık `--auth-token-file` ile Bearer token istenir ve
+  `127.0.0.1` / `localhost` dışındaki adresler token olmadan yayınlanmaz.
+- `--tls-cert` / `--tls-key` ile doğrudan HTTPS, `--allowed-host` ile Host başlığı denetimi. HTTP modunda yanlış
+  yazılan seçenekler yok sayılmak yerine sunucuyu durdurur.
+- İstemci token'ı `bearer_token_file` ile dosyadan okur; uzak sunuculara `http://` ile bağlanmaz.
+- Raporlar atomik olarak ve Linux/macOS'ta yalnızca sahibinin okuyabileceği izinlerle yazılır (dizin `0700`,
+  dosya `0600`).
+- Rapor arşivi sembolik bağlantıları izlemez, 10 MB'tan büyük dosyaları okumaz; araçların `limit` değerleri
+  sınırlandı ve boş anahtar kelimeyle arama reddediliyor.
+- Ajan istemlerine, veri dosyalarındaki ve eski raporlardaki metinleri talimat saymama kuralı eklendi.
+- CI'da `pip-audit` taraması ve Dependabot; `SECURITY.md` eklendi.
+
+### Eklenenler
+
+- **Gizlilik modu** (`settings.yaml` → `privacy`): serbest metinlerdeki e-posta, telefon ve IBAN'lar maskelenir,
+  iletişim sütunları gönderilmez (varsayılan açık); satış temsilcisi ve müşteri adları isteğe bağlı olarak takma
+  adlara dönüşür.
+- `export-intel security-check`: yapılandırmanın güvenlik denetimi (`--strict`, `--json`).
+- `export-intel pseudonyms`: takma adların gerçek karşılıkları (yalnızca yerelde).
+- `export-intel create-token`: HTTP MCP sunucuları için token dosyası oluşturur.
+
+### Düzeltilenler
+
+- Köşeli parantez içeren bir soru veya rapor başlığı (ör. `[/]`) analiz bittikten sonra çıktıyı çökertebiliyordu.
+- Tek bir bozuk `run.json` dosyası `list_reports` aracının tamamını hataya düşürüyordu; artık atlanıyor.
+
+### Geçiş notları
+
+- Ağa açık HTTP sunucularınız varsa bir token dosyası oluşturup sunucuya `--auth-token-file`, istemciye
+  `bearer_token_file` ekleyin.
+- Uzak sunucu adresleriniz `http://` ise `https://`e geçin veya `allow_insecure_http: true` ayarlayın.
+- CRM notlarındaki iletişim bilgilerinin ajanlara gitmesini istiyorsanız `redact_contact_details: false` yapın.
+
 ## [0.4.0] — 2026-12-19
 
 ### Eklenenler

@@ -29,6 +29,7 @@ teslim eder.
 - [Kullanım (Python API)](#kullanım-python-api)
 - [Çıktılar ve rapor arşivi](#çıktılar-ve-rapor-arşivi)
 - [MCP sunucularını bağımsız çalıştırma](#mcp-sunucularını-bağımsız-çalıştırma)
+- [Güvenlik ve gizlilik](#güvenlik-ve-gizlilik)
 - [Genişletme](#genişletme)
 - [Testler ve geliştirme](#testler-ve-geliştirme)
 - [Proje yapısı](#proje-yapısı)
@@ -66,6 +67,9 @@ teslim eder.
   - Sistem istemi, araç tanımları ve konuşma geçmişi için prompt caching.
   - Ayarlanabilir efor seviyesi.
   - Güvenlik reddi durumunda sunucu tarafında yedek modele geçiş (server-side fallback).
+- **Güvenlik ve gizlilik**: CRM notlarındaki iletişim bilgileri Claude'a gönderilmeden maskelenir; temsilci ve
+  müşteri adları takma adlara dönüştürülebilir. Ağa açılan MCP sunucuları token ister. `export-intel
+  security-check` yapılandırmadaki açıkları listeler.
 - **Veri formatı bağımsızlığı**: Parquet, CSV veya Excel dosyaları doğrudan okunur.
 
 ## Mimari
@@ -304,6 +308,7 @@ Tüm ayarlar `config/` dizinindeki üç YAML dosyasındadır.
 | `data_dir`, `reports_dir` | Veri ve rapor dizinleri. Göreli yollar proje köküne göre çözülür. |
 | `llm` | `default_model` (varsayılan `claude-opus-5-5`), `default_effort` (`low`…`max`), `max_tokens`, `refusal_fallback`, `prompt_caching`, zaman aşımı ve yeniden deneme. |
 | `orchestrator` | Planlayıcı modeli ve eforu, `max_parallel_agents` (aynı anda çalışan ajan sayısı), `default_lookback_months` (tarih verilmezse analiz edilen son N tam ay). |
+| `privacy` | Claude'a gönderilen kişisel verilerin azaltılması: `redact_contact_details` (varsayılan açık), `pseudonymize_sales_reps`, `pseudonymize_customers`. Bkz. [Güvenlik ve gizlilik](#güvenlik-ve-gizlilik). |
 | `agent_defaults` | `max_tool_iterations` (ajan başına azami model↔araç turu), `max_tool_result_chars`. |
 | `agents` | Ajan bazında geçersiz kılmalar: `enabled`, `model`, `effort`, `max_tool_iterations`. |
 
@@ -325,7 +330,10 @@ Ajanların bağlandığı MCP sunucuları burada tanımlanır.
 - `${PYTHON}` yer tutucusu, uygulamayı çalıştıran Python yorumlayıcısıyla değiştirilir; böylece sunucular aynı
   sanal ortamda başlar.
 - `pass_data_paths: true` (varsayılan) olduğunda veri ve rapor dizinleri sunucuya `--data-dir` /
-  `--reports-dir` argümanları olarak geçirilir.
+  `--reports-dir` argümanları olarak geçirilir. Gizlilik ayarları da bayrak olarak eklenir.
+- `bearer_token_file`: HTTP sunucusuna gönderilecek token'ın dosyası. Token'ı YAML'a yazmayın.
+- Uzak sunucularda `https://` zorunludur; güvenli bir iç ağda `allow_insecure_http: true` ile bilinçli olarak
+  şifresiz bağlantıya izin verilebilir.
 
 Uzak (HTTP) bir sunucu tanımı örneği:
 
@@ -334,7 +342,8 @@ servers:
   erp:
     description: "Merkezi ERP MCP sunucusu"
     transport: http
-    url: "http://mcp.sirket.local:8101/mcp"
+    url: "https://mcp.sirket.local:8101/mcp"
+    bearer_token_file: "~/.config/export-intel/erp.token"
     pass_data_paths: false
 ```
 
@@ -367,6 +376,9 @@ export-intel mcp-tools       # sunuculara bağlanır ve ajanların göreceği ar
 export-intel mcp-tools --server finance --server fx
 export-intel reports         # rapor arşivindeki önceki çalıştırmalar
 export-intel reports 20261216-093015-a1b2c3   # bir çalıştırmanın özeti
+export-intel security-check  # yapılandırmayı güvenlik açısından denetler (--strict: uyarıda da hata kodu)
+export-intel pseudonyms      # raporlardaki takma adların gerçek karşılıkları (yalnızca yerelde)
+export-intel create-token erp.token   # HTTP MCP sunucusu için token dosyası oluşturur
 ```
 
 Veri komutları (`sample-data`, `validate-data`) için [Hızlı başlangıç](#hızlı-başlangıç-örnek-veriyle) ve
@@ -558,10 +570,22 @@ Sunucular varsayılan olarak orkestratör tarafından stdio üzerinden başlatı
 bir makinede ağ servisi olarak yayınlayıp `mcp_servers.yaml` içinde `transport: http` ile bağlanabilirsiniz:
 
 ```bash
+export-intel create-token erp.token
 python -m export_intel.mcp_servers.erp_server \
     --transport streamable-http --host 0.0.0.0 --port 8101 \
-    --data-dir /srv/export-data
+    --auth-token-file erp.token --tls-cert sunucu.crt --tls-key sunucu.key \
+    --redact-contact-details --data-dir /srv/export-data
 ```
+
+İstemci makineye aynı token dosyasını kopyalayıp `bearer_token_file` ile gösterin.
+
+| Seçenek | Açıklama |
+|---|---|
+| `--auth-token-file` | İstemcilerin `Authorization: Bearer …` başlığıyla göndermesi gereken token'ın dosyası. `127.0.0.1` / `localhost` dışındaki adreslerde zorunludur. |
+| `--tls-cert`, `--tls-key` | Sunucuyu doğrudan HTTPS ile yayınlar. Bunun yerine önüne HTTPS sağlayan bir ters vekil sunucu da konabilir. |
+| `--allowed-host` | Kabul edilecek `Host` başlığı (tekrarlanabilir). `mcp.sirket.local:*` bir port içeren, `mcp.sirket.local` portsuz (443) istekleri kabul eder. |
+| `--redact-contact-details`, `--pseudonymize-sales-reps`, `--pseudonymize-customers` | Gizlilik ayarları. Uzak sunucuya `settings.yaml` üzerinden iletilmez, burada verilir. |
+| `--allow-insecure-no-auth` | Token zorunluluğunu kaldırır. Yalnızca kimlik doğrulamayı ters vekil sunucu yapıyorsa kullanın. |
 
 Aynı sunucular MCP destekleyen diğer istemcilere de eklenebilir. Örneğin bir istemcinin MCP yapılandırmasına
 şöyle bir girdi eklenebilir:
@@ -576,6 +600,29 @@ Aynı sunucular MCP destekleyen diğer istemcilere de eklenebilir. Örneğin bir
   }
 }
 ```
+
+## Güvenlik ve gizlilik
+
+Ajanlar çalışırken MCP araç sonuçları Claude API'sine gönderilir. Hangi kişisel verilerin gönderileceğini
+`settings.yaml` içindeki `privacy` bölümü belirler:
+
+| Ayar | Varsayılan | Etkisi |
+|---|---|---|
+| `redact_contact_details` | açık | CRM notları gibi serbest metinlerdeki e-posta, telefon ve IBAN'lar `[e-posta]`, `[telefon]`, `[IBAN]` olur. `email`, `phone`, `contact_name`, `tax_id` gibi ek sütunlar hiç gönderilmez. |
+| `pseudonymize_sales_reps` | kapalı | Satış temsilcisi adları `Temsilci-1a2b3c4d` biçiminde takma adlara dönüşür. |
+| `pseudonymize_customers` | kapalı | Müşteri unvanları `Müşteri <müşteri kimliği>` olur. |
+
+- Veri dosyaları değişmez; hesaplanan rakamlar aynı kalır.
+- Aynı ad her zaman aynı takma ada dönüşür, böylece dönemler karşılaştırılabilir. Raporda geçen bir takma adın
+  kime ait olduğunu `export-intel pseudonyms` yalnızca kendi bilgisayarınızda gösterir.
+- Notların içinde geçen kişi ve firma adları değiştirilmez.
+
+`export-intel security-check` ağ bağlantısı kurmadan yapılandırmayı denetler: dosyaya yazılmış token ve API
+anahtarları, uzak sunuculara şifresiz bağlantılar, eksik kimlik doğrulama, herkese açık dosya izinleri ve kapalı
+gizlilik ayarları. Hata varsa 1 koduyla çıkar; `--strict` uyarıları da hata sayar, `--json` çıktısı otomasyonda
+kullanılabilir.
+
+Alınan önlemlerin tamamı, bilinen sınırlar ve açık bildirimi için [SECURITY.md](SECURITY.md) dosyasına bakın.
 
 ## Genişletme
 
@@ -614,7 +661,7 @@ Ajana özel tarih veya parametre bağlamı eklemek için `extra_context(self, re
 
 - **Mevcut sunucuya araç eklemek:** İlgili sunucu modülünde `@mcp.tool()` ile işaretli bir fonksiyon tanımlayın.
   Fonksiyonun tür ipuçları ve docstring'i, ajanların gördüğü araç şemasına ve açıklamasına dönüşür.
-- **Yeni sunucu eklemek:** `src/export_intel/mcp_servers/` altında bir `MCPServer` sunucusu oluşturun (`run_server(mcp)`
+- **Yeni sunucu eklemek:** `src/export_intel/mcp_servers/` altında bir `ExportMCPServer` sunucusu oluşturun (`run_server(mcp)`
   ile başlatın). Ardından sunucuyu `config/mcp_servers.yaml` dosyasına ekleyin ve ilgili ajanların
   `mcp_servers` listesine yazın.
 
@@ -636,6 +683,7 @@ simüle edilir.
 | `test_data_layer.py`, `test_validation.py`, `test_sample_data.py` | Veri okuma/normalizasyon, marj hesapları, veri denetimi, örnek veri üreteci |
 | `test_mcp_tools.py`, `test_report_store.py`, `test_tool_catalog.py` | 58 MCP aracının tamamı, hesap doğrulamaları, araç şemaları ve ajan talimatlarındaki araç referansları |
 | `test_kpi.py` | Gösterge panosu: dönem seçimi, yıllık karşılaştırma, marj, bütçe oranlaması, alacak/DSO, filtreler, eksik tablolar |
+| `test_security.py`, `test_privacy.py` | Token doğrulaması, ağa açık adres ve HTTPS kuralları, yapılandırma denetimi, maskeleme ve takma adlar |
 | `test_agent_loop.py`, `test_llm.py` | Araç kullanım döngüsü, girdi doğrulama, araç bütçesi, `max_tokens`/reddetme/hata durumları, istek oluşturma |
 | `test_orchestrator.py`, `test_scheduling.py`, `test_registry_workflows.py` | Bağımlılık sırası, paralellik sınırı, sentez, planlayıcı, iş akışları |
 | `test_cli.py`, `test_config.py`, `test_reporting.py`, `test_schemas.py` | Komut satırı, yapılandırma, Markdown/JSON raporlar ve rapor arşivi |
@@ -643,7 +691,8 @@ simüle edilir.
 
 GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) her push ve pull request'te Ruff
 kontrolünü, Linux'ta Python 3.11–3.14 ve Windows'ta Python 3.12 ile test paketini ve bir CLI duman testini
-(örnek veri üretimi + `validate-data --strict` + `kpi`) çalıştırır.
+(örnek veri üretimi, `validate-data --strict`, `kpi`, `pseudonyms`, `security-check`) çalıştırır. Bağımlılıklar
+`pip-audit` ile bilinen güvenlik açıklarına karşı taranır.
 
 ## Proje yapısı
 
@@ -663,6 +712,8 @@ ihracat-satis-zekasi/
 │   ├── schemas.py              # rapor, plan, parametre ve sonuç modelleri
 │   ├── sample_data.py          # deterministik sentetik veri seti üreteci (sample-data)
 │   ├── kpi.py                  # model çağrısı yapmadan gösterge panosu (kpi)
+│   ├── security.py             # adres/token denetimleri ve security-check
+│   ├── privacy.py              # maskeleme ve takma adlar (gizlilik modu)
 │   ├── agents/
 │   │   ├── base.py             # BaseAgent: istem, araç kullanım döngüsü, rapor ayrıştırma
 │   │   ├── registry.py         # ajan kayıt defteri
@@ -679,6 +730,7 @@ ihracat-satis-zekasi/
 │   └── reporting/              # Markdown/JSON rapor yazıcı ve rapor arşivi okuyucu
 ├── tests/                      # pytest test paketi (sahte Claude/MCP + örnek veri)
 ├── CHANGELOG.md
+├── SECURITY.md                 # açık bildirimi, veri akışı, bilinen sınırlar
 ├── pyproject.toml
 └── requirements.txt
 ```
