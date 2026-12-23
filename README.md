@@ -26,6 +26,7 @@ teslim eder.
 - [Verilerin hazırlanması](#verilerin-hazırlanması)
 - [Yapılandırma](#yapılandırma)
 - [Kullanım (komut satırı)](#kullanım-komut-satırı)
+- [Maliyet ve harcama sınırı](#maliyet-ve-harcama-sınırı)
 - [Kullanım (Python API)](#kullanım-python-api)
 - [Çıktılar ve rapor arşivi](#çıktılar-ve-rapor-arşivi)
 - [MCP sunucularını bağımsız çalıştırma](#mcp-sunucularını-bağımsız-çalıştırma)
@@ -51,6 +52,8 @@ teslim eder.
   - Ajanları bağımlılık sırasına göre çalıştırır; birbirinden bağımsız ajanlar paralel çalışır.
   - Bir ajanın bulgularını, ona bağımlı ajanlara bağlam olarak aktarır.
   - Serbest metin sorular için hangi ajanların çalışacağına bir planlayıcı karar verir.
+  - Veriyi ajanlar başlamadan önce denetler: veri yoksa veya dönemde satış bulunmuyorsa çalıştırma başlamaz.
+  - Her raporu, ajanı biter bitmez kaydeder; çalıştırma yarıda kalırsa tamamlanan raporlar kaybolmaz.
 - **Sentez**: Yönetici Özeti ajanı tüm raporları birleştirir. Ana rakamları doğrular, çelişkileri çözer, önceki
   dönemin raporuyla karşılaştırır ve önceliklendirilmiş bir aksiyon listesi çıkarır.
 - **Yapılandırılmış raporlar**: Her ajan raporu aynı yapıda üretilir:
@@ -67,10 +70,14 @@ teslim eder.
   - Sistem istemi, araç tanımları ve konuşma geçmişi için prompt caching.
   - Ayarlanabilir efor seviyesi.
   - Güvenlik reddi durumunda sunucu tarafında yedek modele geçiş (server-side fallback).
+- **Harcama takibi**: Her çalıştırmanın tahmini maliyeti gösterilir; [harcama sınırı](#maliyet-ve-harcama-sınırı)
+  konabilir.
 - **Güvenlik ve gizlilik**: CRM notlarındaki iletişim bilgileri Claude'a gönderilmeden maskelenir; temsilci ve
   müşteri adları takma adlara dönüştürülebilir. Ağa açılan MCP sunucuları token ister. `export-intel
   security-check` yapılandırmadaki açıkları listeler.
-- **Veri formatı bağımsızlığı**: Parquet, CSV veya Excel dosyaları doğrudan okunur.
+- **Veri formatı bağımsızlığı**: Parquet, CSV veya Excel dosyaları doğrudan okunur. Türkçe Excel çıktısındaki
+  yazımlar (`;` ayırıcı, `1.234,56`, `05.03.2026`, Windows-1254) tanınır; belirsiz kalan değerler uyarı olarak
+  bildirilir.
 
 ## Mimari
 
@@ -95,17 +102,20 @@ flowchart TB
 
 **Akış**
 
-1. Orkestratör yalnızca seçilen ajanların ihtiyaç duyduğu MCP sunucularını başlatır ve bağlanır. stdio
-   sunucuları alt süreç olarak başlatılır; HTTP sunucularına ağ üzerinden bağlanılır.
-2. Her ajan yalnızca kendisine tanımlı sunucuların araçlarını görür. Araç adları `sunucu__araç` biçimindedir,
+1. Orkestratör veri dizinini denetler. Tablo yoksa, satış tablosu okunamıyorsa veya seçilen dönemde satış yoksa
+   çalıştırma başlamaz; hiçbir kayıtla eşleşmeyen filtreler uyarı olarak bildirilir.
+2. Yalnızca seçilen ajanların ihtiyaç duyduğu MCP sunucuları başlatılır. stdio sunucuları alt süreç olarak
+   çalışır; HTTP sunucularına ağ üzerinden bağlanılır.
+3. Her ajan yalnızca kendisine tanımlı sunucuların araçlarını görür. Araç adları `sunucu__araç` biçimindedir,
    ör. `finance__get_product_margins`.
-3. Ajan, Claude ile çok turlu bir araç kullanım döngüsü yürütür. Araç girdileri çalıştırılmadan önce JSON
+4. Ajan, Claude ile çok turlu bir araç kullanım döngüsü yürütür. Araç girdileri çalıştırılmadan önce JSON
    şemasına göre doğrulanır. Bağımsız araç çağrıları paralel yapılır.
-4. Ajan, araç bütçesi (`max_tool_iterations`) dolduğunda topladığı verilerle raporunu tamamlar.
-5. Ajan, nihai raporunu `AgentReport` JSON şemasına uygun olarak üretir.
-6. Bağımlı ajanlar, bağlı oldukları ajanların raporlarını bağlam olarak alır. Örneğin Stok ve Tedarik ajanı,
+5. Ajan, araç bütçesi (`max_tool_iterations`) dolduğunda topladığı verilerle raporunu tamamlar.
+6. Ajan, nihai raporunu `AgentReport` JSON şemasına uygun olarak üretir. Rapor hemen `reports/<run_id>/` altına
+   yazılır.
+7. Bağımlı ajanlar, bağlı oldukları ajanların raporlarını bağlam olarak alır. Örneğin Stok ve Tedarik ajanı,
    Satış Tahmini ajanının bulgularını kullanır.
-7. Sentez ajanı tüm raporları birleştirir. Sonuçlar `reports/<run_id>/` altına yazılır.
+8. Sentez ajanı tüm raporları birleştirir; özet ve çalıştırma manifestosu aynı dizine eklenir.
 
 ## Ajanlar
 
@@ -158,10 +168,13 @@ Tüm sunucular [MCP Python SDK](https://github.com/modelcontextprotocol/python-s
 
 | Kalem | Hesaplama |
 |---|---|
-| Satılan malın maliyeti | `product_costs` tablosundaki aylık birim maliyet; o ay için kayıt yoksa `products.standard_cost_usd` |
+| Satılan malın maliyeti | `product_costs` tablosundaki aylık birim maliyet; o ay için kayıt yoksa `products.standard_cost_usd`, o da yoksa ürünün daha önceki son aylık maliyeti. Hiçbiri yoksa satır marj hesabına girmez ve not olarak bildirilir. |
 | Lojistik maliyeti | `shipments` tablosundan, fatura bazında satış tutarına orantılı olarak dağıtılır |
 | Brüt marj | Net satış − satılan malın maliyeti |
 | Katkı marjı | Brüt marj − lojistik maliyeti |
+
+**Tamamlanmamış dönemler:** Veri ayın ortasında bitiyorsa o ay tahmin, mevsimsellik ve anomali hesaplarına katılmaz;
+yarım ayın cirosu satışlarda düşüş gibi görünmez. Dışarıda bırakılan dönem araç sonucunda not olarak belirtilir.
 
 **Yeni analiz araçlarının yöntemi:**
 
@@ -205,6 +218,15 @@ pip install -e .
 Kurulumdan sonra `export-intel` komutu kullanılabilir. Aynı arayüze `python -m export_intel` ile de
 erişilebilir.
 
+**Depoyu klonlamadan:** Paketi doğrudan kurup varsayılan yapılandırma dosyalarını boş bir çalışma dizinine
+yazabilirsiniz. `init` var olan dosyalara dokunmaz.
+
+```bash
+pip install "git+https://github.com/bareng500/ihracat-satis-zekasi.git"
+export-intel init ihracat-analizi       # config/*.yaml ve data/README.md
+cd ihracat-analizi
+```
+
 ## Hızlı başlangıç (örnek veriyle)
 
 Kendi verilerinizi hazırlamadan önce platformu sentetik bir veri setiyle deneyebilirsiniz:
@@ -238,7 +260,7 @@ eden ürünler, yüksek iskontolu faturalar, stok darboğazları ve satış yap�
 Uygulama Anthropic Python SDK'sını kullanır; kimlik bilgisi SDK tarafından otomatik olarak bulunur. İki yol
 vardır:
 
-1. **Önerilen — tarayıcıyla oturum açma.** [Anthropic CLI](https://docs.anthropic.com/) (`ant`) ile bir kez
+1. **Önerilen — tarayıcıyla oturum açma.** [Anthropic CLI](https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart) (`ant`) ile bir kez
    aşağıdaki komutu çalıştırın. API anahtarı oluşturmanız gerekmez.
 
    ```bash
@@ -268,7 +290,8 @@ Kimlik bilgileri hiçbir yapılandırma dosyasına yazılmaz ve depoya eklenmez.
 | `competitor_prices`, `market_data` | Pazar ve rakip verileri |
 | `inventory`, `production_capacity` | Stok ve üretim kapasitesi |
 
-Zorunlu ve isteğe bağlı sütunların tam listesi için **[data/README.md](data/README.md)** dosyasına bakın.
+Zorunlu ve isteğe bağlı sütunların tam listesi ile tarih, sayı ve CSV yazım kuralları için
+**[data/README.md](data/README.md)** dosyasına bakın.
 Bir tablo eksikse yalnızca o tabloya dayanan araçlar devre dışı kalır. Ajanlar bu durumu raporlarında
 "veri eksiklikleri" başlığı altında belirtir.
 
@@ -285,11 +308,13 @@ export-intel validate-data --strict              # uyarılarda da hata koduyla �
 
 | Denetim | Örnek |
 |---|---|
-| Şema | Eksik zorunlu sütunlar, okunamayan dosyalar, boş tablolar |
+| Şema | Eksik zorunlu sütunlar, aynı adlı sütunlar, okunamayan dosyalar, boş tablolar |
 | Tür dönüşümü | Tarih/sayı olarak okunamayan değerler (`31/02/2026`, `abc`) ve boş zorunlu hücreler |
-| Tekrar | Birincil anahtarı tekrarlayan satırlar (ör. aynı `customer_id`) |
+| Belirsiz yazım | Binlik mi ondalık mı olduğu anlaşılamayan sayılar (`1.234`); `05/03/2026` gibi tarihlerin hangi sırayla okunduğu |
+| Tekrar | Birincil anahtarı tekrarlayan satırlar (ör. aynı `customer_id`), birebir aynı satış satırları |
+| Yazım farkı | Aynı ülkenin veya kategorinin birden fazla biçimde yazılması (`Almanya` / `ALMANYA`) |
 | Referans | Satıştaki müşteri/ürün kodlarının ana verilerde bulunmaması |
-| İş kuralları | Sıfır/negatif miktar, vade tarihi faturadan önce, sıfır kur, aralık dışı olasılık |
+| İş kuralları | Sıfır/negatif miktar veya birim maliyet, gelecek tarihli fatura, vade tarihi faturadan önce, sıfır veya ters yazılmış kur, tahsilat tarihi ile tutarının çelişmesi, aralık dışı olasılık |
 | Kapsam | Satış geçmişi uzunluğu, maliyeti bulunmayan ürünler, kuru bulunmayan para birimleri |
 
 Hatalar giderilmeden analiz çalıştırılabilir; ancak ilgili araçlar eksik veya yanlış sonuç üretebilir. Çıkış kodu
@@ -297,17 +322,18 @@ hata varsa `1`, yoksa `0` olur.
 
 ## Yapılandırma
 
-Tüm ayarlar `config/` dizinindeki üç YAML dosyasındadır.
+Tüm ayarlar `config/` dizinindeki üç YAML dosyasındadır. Tanınmayan bir ayar veya ajan adı hata verir ve
+çalıştırma başlamaz; yanlış yazılmış bir gizlilik veya harcama ayarı sessizce yok sayılmaz.
 
 ### `config/settings.yaml`
 
 | Bölüm | Açıklama |
 |---|---|
-| `company` | Şirket adı, merkez ülke, raporlama ve yerel para birimi, sektör, mali yıl başlangıcı. Ajan istemlerine bağlam olarak eklenir. |
+| `company` | Şirket adı, merkez ülke, raporlama ve yerel para birimi, sektör, mali yıl başlangıcı. Ajan istemlerine bağlam olarak eklenir. Raporlama para birimi (`base_currency`) yalnızca USD olabilir. |
 | `language` | Raporların dili (varsayılan `Türkçe`). |
 | `data_dir`, `reports_dir` | Veri ve rapor dizinleri. Göreli yollar proje köküne göre çözülür. |
-| `llm` | `default_model` (varsayılan `claude-opus-5-5`), `default_effort` (`low`…`max`), `max_tokens`, `refusal_fallback`, `prompt_caching`, zaman aşımı ve yeniden deneme. |
-| `orchestrator` | Planlayıcı modeli ve eforu, `max_parallel_agents` (aynı anda çalışan ajan sayısı), `default_lookback_months` (tarih verilmezse analiz edilen son N tam ay). |
+| `llm` | `default_model` (varsayılan `claude-opus-5-5`), `default_effort` (`low`…`max`), `max_tokens`, `refusal_fallback`, `prompt_caching`, zaman aşımı ve yeniden deneme, `prices` (maliyet tahmininde kullanılan fiyatlar). |
+| `orchestrator` | Planlayıcı modeli ve eforu, `max_parallel_agents` (aynı anda çalışan ajan sayısı), `default_lookback_months` (tarih verilmezse analiz edilen son N tam ay), `max_cost_usd` ([harcama sınırı](#maliyet-ve-harcama-sınırı)). |
 | `privacy` | Claude'a gönderilen kişisel verilerin azaltılması: `redact_contact_details` (varsayılan açık), `pseudonymize_sales_reps`, `pseudonymize_customers`. Bkz. [Güvenlik ve gizlilik](#güvenlik-ve-gizlilik). |
 | `agent_defaults` | `max_tool_iterations` (ajan başına azami model↔araç turu), `max_tool_result_chars`. |
 | `agents` | Ajan bazında geçersiz kılmalar: `enabled`, `model`, `effort`, `max_tool_iterations`. |
@@ -331,6 +357,8 @@ Ajanların bağlandığı MCP sunucuları burada tanımlanır.
   sanal ortamda başlar.
 - `pass_data_paths: true` (varsayılan) olduğunda veri ve rapor dizinleri sunucuya `--data-dir` /
   `--reports-dir` argümanları olarak geçirilir. Gizlilik ayarları da bayrak olarak eklenir.
+- `tool_timeout_seconds`: Tek bir araç çağrısının azami süresi (varsayılan 120). Yanıt vermeyen araç ajanı
+  bekletmez; ajan hatayı görür ve devam eder.
 - `bearer_token_file`: HTTP sunucusuna gönderilecek token'ın dosyası. Token'ı YAML'a yazmayın.
 - Uzak sunucularda `https://` zorunludur; güvenli bir iç ağda `allow_insecure_http: true` ile bilinçli olarak
   şifresiz bağlantıya izin verilebilir.
@@ -369,6 +397,7 @@ workflows:
 ### Bilgi komutları
 
 ```bash
+export-intel init            # varsayılan config/ dosyalarını ve veri sözlüğünü çalışma dizinine yazar
 export-intel agents          # 20 ajanı, MCP sunucularını ve bağımlılıklarını listeler
 export-intel workflows       # hazır iş akışlarını listeler
 export-intel mcp-servers     # yapılandırılmış MCP sunucularını listeler
@@ -478,7 +507,39 @@ export-intel run scenario_simulation --param 'scenarios=[
 | `--param anahtar=değer` | Ajanlara ek parametre (tekrarlanabilir). |
 | `--config-dir` | Yapılandırma dizini (varsayılan `config`). |
 | `--data-dir`, `--reports-dir` | Veri ve rapor dizinlerini geçersiz kılar. |
+| `--max-cost` | Bu çalıştırma için tahmini harcama sınırı (USD). |
 | `--verbose` | Ayrıntılı günlük (ajan turları, araç çağrıları). |
+
+`run`, `workflow` ve `ask` komutlarının çıkış kodları:
+
+| Kod | Anlamı |
+|---|---|
+| `0` | Ana sonuç üretildi (uyarı olabilir). |
+| `1` | Claude API hatası, sunuculara bağlanılamaması, yarıda kalan çalıştırma veya eksik ana sonuç. |
+| `2` | Çalıştırma başlamadı: hatalı seçenek, yapılandırma veya veri. Ajanlar için istek gönderilmedi (`ask` komutunda planlayıcı isteği gönderilmiş olabilir). |
+| `130` | Kullanıcı iptal etti (Ctrl+C). |
+
+## Maliyet ve harcama sınırı
+
+Her çalıştırmanın sonunda, `summary.md` ve `run.json` içinde tahmini maliyet gösterilir. Tutar, Claude API'sinin
+bildirdiği token sayıları ve yerleşik liste fiyatlarıyla hesaplanır; fatura yerine geçmez. Fiyatlar değişirse veya
+anlaşmalı fiyatınız varsa `settings.yaml` → `llm.prices` ile kendi değerlerinizi verin. Fiyatı bilinmeyen bir model
+kullanılırsa tutarın eksik olduğu belirtilir.
+
+Varsayılan olarak harcama sınırı **yoktur**. Tek bir çalıştırma için komut satırından, hepsi için
+`settings.yaml` → `orchestrator.max_cost_usd` ile koyabilirsiniz:
+
+```bash
+export-intel workflow full_analysis --max-cost 10
+```
+
+Sınır dolduğunda yeni ajan başlatılmaz; çalışan ajanlar yeni araç çağırmadan, eldeki verilerle raporunu tamamlar.
+Bu yüzden gerçekleşen tutar sınırı bir miktar aşabilir. Kesin bir üst sınır için Claude Console'daki harcama
+limitini de ayarlayın.
+
+Maliyeti azaltmak için `default_effort` düşürülebilir, ajan bazında daha küçük bir model seçilebilir veya
+`full_analysis` yerine konuya özel bir iş akışı çalıştırılabilir. İlk denemeyi tek bir ajanla yapıp maliyeti görmeniz
+önerilir.
 
 ## Kullanım (Python API)
 
@@ -526,7 +587,9 @@ Her çalıştırma bir `RunOutcome` döndürür:
 | `synthesis` | Sentez ajanının sonucu |
 | `plan` | Planlayıcının kararı (yalnızca `ask`) |
 | `final_result()` | Kullanıcıya gösterilecek ana sonuç |
-| `total_usage()` | Toplam token kullanımı |
+| `total_usage()` | Toplam token kullanımı ve tahmini maliyet (`cost_usd`) |
+| `warnings` | Sonuçları okurken bilinmesi gerekenler (eşleşmeyen filtre, harcama sınırı, atlanan ajan) |
+| `interrupted` | Çalıştırma yarıda kaldıysa nedeni, yoksa `None` |
 | `output_dir` | Raporların yazıldığı dizin |
 
 ## Çıktılar ve rapor arşivi
@@ -535,7 +598,7 @@ Her çalıştırma `reports/<run_id>/` altına yazılır:
 
 ```text
 reports/20261216-093015-a1b2c3/
-├── run.json                 # manifesto: tür, parametreler, plan, ajan durumları, token kullanımı
+├── run.json                 # manifesto: tür, parametreler, plan, ajan durumları, token kullanımı, tahmini maliyet
 ├── summary.md               # yönetici özeti + ajan durum tablosu
 └── agents/
     ├── sales_performance.json
@@ -544,6 +607,9 @@ reports/20261216-093015-a1b2c3/
     ├── executive_summary.json
     └── executive_summary.md
 ```
+
+Ajan raporları çalıştırma sürerken, tamamlandıkça yazılır. Çalıştırma API hatası veya iptal nedeniyle yarıda kalırsa
+biten raporlar saklanır, `run.json` içine nedeni yazılır ve `export-intel reports` listesinde "(yarıda)" görünür.
 
 Her ajan raporu şu bölümleri içerir:
 
@@ -680,25 +746,34 @@ simüle edilir.
 
 | Test dosyası | Kapsam |
 |---|---|
-| `test_data_layer.py`, `test_validation.py`, `test_sample_data.py` | Veri okuma/normalizasyon, marj hesapları, veri denetimi, örnek veri üreteci |
+| `test_parsing.py` | Tarih, dönem ve sayı yazımları; CSV ayırıcısı ve karakter kodlaması |
+| `test_data_layer.py`, `test_validation.py`, `test_sample_data.py` | Veri okuma/normalizasyon, dönem tamlığı, marj hesapları, veri denetimi, örnek veri üreteci |
 | `test_mcp_tools.py`, `test_report_store.py`, `test_tool_catalog.py` | 58 MCP aracının tamamı, hesap doğrulamaları, araç şemaları ve ajan talimatlarındaki araç referansları |
 | `test_kpi.py` | Gösterge panosu: dönem seçimi, yıllık karşılaştırma, marj, bütçe oranlaması, alacak/DSO, filtreler, eksik tablolar |
 | `test_security.py`, `test_privacy.py` | Token doğrulaması, ağa açık adres ve HTTPS kuralları, yapılandırma denetimi, maskeleme ve takma adlar |
 | `test_agent_loop.py`, `test_llm.py` | Araç kullanım döngüsü, girdi doğrulama, araç bütçesi, `max_tokens`/reddetme/hata durumları, istek oluşturma |
+| `test_api_contract.py` | Gerçek Anthropic SDK'sıyla, sahte bir HTTP sunucusuna karşı istek gövdesi, akış okuma ve hata türleri |
+| `test_pricing.py` | Maliyet tahmini ve harcama sınırı |
 | `test_orchestrator.py`, `test_scheduling.py`, `test_registry_workflows.py` | Bağımlılık sırası, paralellik sınırı, sentez, planlayıcı, iş akışları |
 | `test_cli.py`, `test_config.py`, `test_reporting.py`, `test_schemas.py` | Komut satırı, yapılandırma, Markdown/JSON raporlar ve rapor arşivi |
+| `test_mcp_manager.py` | MCP bağlantı yöneticisi: araç listesi, zaman aşımı, hata iletimi |
 | `test_mcp_integration.py` | Gerçek MCP sunucularının stdio ve streamable HTTP ile alt süreç olarak başlatılması (`integration` işaretli) |
 
 GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) her push ve pull request'te Ruff
 kontrolünü, Linux'ta Python 3.11–3.14 ve Windows'ta Python 3.12 ile test paketini ve bir CLI duman testini
-(örnek veri üretimi, `validate-data --strict`, `kpi`, `pseudonyms`, `security-check`) çalıştırır. Bağımlılıklar
-`pip-audit` ile bilinen güvenlik açıklarına karşı taranır.
+(örnek veri üretimi, `validate-data --strict`, `kpi`, `pseudonyms`, `security-check`) çalıştırır. Ayrı bir iş, paketi
+oluşturup deponun bulunmadığı boş bir dizinde kurar ve `init` ile başlayan ilk kullanımı dener. Kimlik bilgisi
+olmadan başlatılan bir analizin anlaşılır bir hatayla durduğu da denetlenir. Bağımlılıklar `pip-audit` ile bilinen
+güvenlik açıklarına karşı taranır.
+
+CI gerçek Claude API'sine istek göndermez. Yeni bir sürümü kullanmadan önce örnek veriyle bir ajanı gerçek API ile
+çalıştırıp raporu inceleyin (ücretlidir): `export-intel run sales_performance --max-cost 2`
 
 ## Proje yapısı
 
 ```text
 ihracat-satis-zekasi/
-├── .github/workflows/ci.yml    # GitHub Actions: lint + test matrisi + CLI duman testi
+├── .github/workflows/ci.yml    # GitHub Actions: lint + test matrisi + paket + CLI duman testi
 ├── config/
 │   ├── settings.yaml           # şirket, model, orkestratör ve ajan ayarları
 │   ├── mcp_servers.yaml        # MCP sunucu tanımları
@@ -708,7 +783,9 @@ ihracat-satis-zekasi/
 ├── src/export_intel/
 │   ├── cli.py                  # export-intel komut satırı arayüzü
 │   ├── config.py               # YAML yapılandırma modelleri
+│   ├── scaffold.py             # varsayılan dosyaları çalışma dizinine yazar (init)
 │   ├── llm.py                  # Claude istemcisi (streaming, structured outputs, caching, fallback)
+│   ├── pricing.py              # tahmini maliyet ve harcama sınırı
 │   ├── schemas.py              # rapor, plan, parametre ve sonuç modelleri
 │   ├── sample_data.py          # deterministik sentetik veri seti üreteci (sample-data)
 │   ├── kpi.py                  # model çağrısı yapmadan gösterge panosu (kpi)
@@ -721,12 +798,13 @@ ihracat-satis-zekasi/
 │   │   └── *.py                # uzman ajanlar
 │   ├── orchestrator/
 │   │   ├── orchestrator.py     # run_agent / run_workflow / ask
+│   │   ├── preflight.py        # ajanlar başlamadan önceki veri denetimi
 │   │   ├── planner.py          # soru → ajan planı
 │   │   └── scheduling.py       # bağımlılık sırası ve paralel seviyeler
 │   ├── mcp_client/
 │   │   └── manager.py          # MCP bağlantı yöneticisi (stdio + streamable HTTP)
 │   ├── mcp_servers/            # 10 özel MCP sunucusu
-│   ├── data/                   # veri deposu, şema, filtreler, marj hesapları, veri denetimi
+│   ├── data/                   # veri deposu, şema, yazım kuralları, filtreler, marj hesapları, veri denetimi
 │   └── reporting/              # Markdown/JSON rapor yazıcı ve rapor arşivi okuyucu
 ├── tests/                      # pytest test paketi (sahte Claude/MCP + örnek veri)
 ├── CHANGELOG.md
@@ -742,6 +820,5 @@ ihracat-satis-zekasi/
 - `sample-data` ile üretilen veriler sentetiktir ve yalnızca deneme amaçlıdır; mevzuat ve teşvik tablolarındaki
   değerler gerçek oranları yansıtmaz.
 - Model ve efor seviyesi, maliyet ile analiz derinliği arasındaki dengeyi belirler.
-  - Kapsamlı iş akışlarında (`full_analysis`) çok sayıda model isteği yapılır.
-  - Daha hafif kullanım için `settings.yaml` içinde `default_effort: low` ayarlanabilir.
-  - Ajan bazında daha hızlı bir model de seçilebilir.
+  Kapsamlı iş akışlarında (`full_analysis`) çok sayıda model isteği yapılır; bkz.
+  [Maliyet ve harcama sınırı](#maliyet-ve-harcama-sınırı).

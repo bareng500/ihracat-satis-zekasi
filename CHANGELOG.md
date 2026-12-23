@@ -3,6 +3,63 @@
 Bu dosya projedeki önemli değişiklikleri listeler. Sürümler [Anlamsal Sürümleme](https://semver.org/lang/tr/)
 kurallarını izler.
 
+## [0.6.0] — 2026-12-23
+
+Bu sürüm yeni analiz eklemez; gerçek şirket verisiyle ve ücretli API ile güvenle kullanılabilmesi için veri okuma,
+ajan döngüsü ve kurulum tarafındaki eksikleri giderir.
+
+### Düzeltilenler: yanlış rakam üretebilen hatalar
+
+- **Tarih ve sayı yazımları:** `05.03.2026` ay önce okunabiliyor, `1.234,56` ve `;` ile ayrılmış Türkçe Excel
+  çıktıları boş veya yanlış değere dönüşebiliyordu. Yazım artık dosyadaki kanıta göre belirlenir; belirsiz kalanlar
+  uyarı olarak bildirilir. Windows-1254 ve UTF-16 dosyalar okunur.
+- **Yarım aylar:** Veri ay ortasında bitiyorsa son ay tahmin ve anomali hesaplarında satış düşüşü gibi görünüyordu.
+  Tamamlanmamış dönemler artık bu hesaplara katılmıyor.
+- **Filtreler:** `italya` / `İTALYA` gibi Türkçe `i/ı` farkları eşleşmiyordu. Hiçbir kayıtla eşleşmeyen filtre
+  değerleri artık açıkça bildirilir.
+- **Alacaklar:** Tarihi yazılmamış kısmi tahsilatlar ve vade tarihi olmayan alacaklar araçlar arasında farklı
+  hesaplanıyordu; tek kural kullanılıyor ve vadesi bilinmeyenler ayrı satırda gösteriliyor.
+- **Birim maliyet:** O ayın maliyeti ve standart maliyet yoksa ürünün önceki son aylık maliyeti kullanılıyor; önceden bu
+  satışlar marj hesabından düşüyordu.
+- **Stok:** Depoların sayım tarihleri farklıysa her deponun kendi son sayımı kullanılıyor.
+- Yanlış yazılmış ileri tarihli tek bir fatura (ör. 2062) bütün dönemleri kaydırmıyor.
+
+### Düzeltilenler: kaybolan sonuçlar ve hatalar
+
+- Akış ortasında kopan bağlantı veya geçici sunucu hatası ajanın bütün işini kaybettiriyordu; istek yeniden deneniyor.
+- Raporlar yalnızca çalıştırma bittiğinde yazılıyordu. Artık her rapor ajanı biter bitmez kaydediliyor; yarıda kalan
+  çalıştırmalar nedeni ile birlikte arşivde kalıyor.
+- Kimlik bilgisi yokken komut Python hatasıyla çöküyordu; artık ne yapılacağını söyleyen bir mesaj veriyor.
+- Şemaya uymayan veya zaman aşımına uğrayan yanıtlardaki araç çağrıları çalıştırılmıyor; yanıt yeniden isteniyor.
+- Yanıt vermeyen bir MCP aracı ajanı süresiz bekletebiliyordu (`tool_timeout_seconds`, varsayılan 120).
+- `pip install` ile kurulan pakette yapılandırma dosyaları yoktu; komutlar yalnızca depo içinde çalışıyordu.
+
+### Eklenenler
+
+- **Tahmini maliyet ve harcama sınırı:** her çalıştırmada tahmini tutar, `--max-cost` ve
+  `orchestrator.max_cost_usd`, özel fiyatlar için `llm.prices`.
+- **`export-intel init`:** varsayılan yapılandırma dosyalarını ve veri sözlüğünü çalışma dizinine yazar.
+- **Ön denetim:** veri yoksa, okunamıyorsa veya seçilen dönemde satış yoksa ajanlar başlatılmaz.
+- `validate-data`: tarih sırası, belirsiz sayılar, birebir aynı satırlar, gelecek tarihli faturalar, yazım farkları,
+  ters yazılmış kurlar, çelişen tahsilat bilgileri ve sıfır/negatif birim maliyet denetimleri.
+- `run.json` ve `RunOutcome`: `warnings`, `interrupted` ve tahmini maliyet alanları.
+- Claude Opus 5.6 ve Sonnet 5.6 için yedek modele geçiş desteği.
+- CI: paketin boş bir dizinde kurulup kullanılması, kimlik bilgisi olmadan çalıştırma ve gerçek SDK ile API
+  sözleşmesi testleri.
+
+### Değişenler
+
+- Anthropic Python SDK 2.x'e geçildi (`anthropic>=2.25,<3`); `httpx2` için üst sınır eklendi.
+- CI `actions/checkout@v7` ve `actions/setup-python@v7` kullanıyor.
+
+### Geçiş notları
+
+- **Tanınmayan ayarlar artık hata verir.** Üç YAML dosyasında yanlış yazılmış veya kaldırılmış bir anahtar varsa komutlar
+  2 koduyla durur ve doğru adı önerir.
+- `company.base_currency` yalnızca `USD` olabilir. Başka bir değer rakamları çevirmiyor, yalnızca etiketi değiştiriyordu.
+- Çıkış kodları: çalıştırma başlamadıysa `2`, API hatası veya eksik ana sonuçta `1`, iptalde `130`.
+- Tahmin, anomali, marj ve alacak rakamları yukarıdaki düzeltmeler nedeniyle 0.5.0 raporlarından farklı çıkabilir.
+
 ## [0.5.0] — 2026-12-23
 
 ### Güvenlik

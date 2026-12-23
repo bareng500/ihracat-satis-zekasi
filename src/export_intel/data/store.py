@@ -148,9 +148,9 @@ class DataStore:
             frame = read_csv(path, known_columns=spec.schema_columns, text_columns=typed)
         else:
             with pd.ExcelFile(path) as workbook:
-                header = workbook.parse(nrows=0).columns
+                header = pd.read_excel(workbook, nrows=0).columns
                 id_dtypes = {column: str for column in header if str(column).strip() in spec.id_columns}
-                frame = workbook.parse(dtype=id_dtypes or None)
+                frame = pd.read_excel(workbook, dtype=id_dtypes or None)
 
         frame.columns = [str(column).strip() for column in frame.columns]
         repeated = sorted({column for column in frame.columns[frame.columns.duplicated()] if column in spec.schema_columns})

@@ -26,6 +26,8 @@ Düzeltmeler yalnızca `main` dalındaki son sürüme yapılır.
   ile bağlanmaz.
 - **Gizli bilgiler:** Token'lar yapılandırmaya veya komut satırına yazılmaz, dosyadan okunur. Hata mesajları ve
   `security-check` çıktısı gizli değerleri içermez.
+- **Yapılandırma:** Tanınmayan ayarlar hata verir. Yanlış yazılmış bir gizlilik ayarı (ör. `pseudonimize_customers`)
+  sessizce yok sayılıp kişisel verilerin gönderilmesine yol açmaz.
 - **Kişisel veriler:** CRM notlarındaki iletişim bilgileri varsayılan olarak maskelenir; temsilci ve müşteri adları
   isteğe bağlı olarak takma adlara dönüştürülür.
 - **Dosyalar:** Raporlar Linux ve macOS'ta yalnızca sahibinin okuyabileceği izinlerle yazılır. Arşiv okuyucusu arşiv

@@ -17,18 +17,38 @@ referansları (ör. `sales.customer_id` → `customers.customer_id`) kontrol ede
 ## Genel kurallar
 
 - Her tablo `<tablo_adı>.parquet`, `<tablo_adı>.csv` veya `<tablo_adı>.xlsx` olarak aranır (bu öncelik sırasıyla).
-- CSV dosyaları UTF-8 (BOM'lu veya BOM'suz) olmalıdır; ondalık ayırıcı nokta (`.`) kullanılmalıdır.
-- Tarih sütunları `YYYY-AA-GG`, dönem (`period`) sütunları `YYYY-AA` biçimindedir.
+  Excel dosyalarında ilk sayfa okunur; ilk satır sütun adlarıdır.
+- Sütun adları küçük harf ve alt çizgi ile yazılır. **Zorunlu** sütunlar eksikse tablo yüklenmez; **isteğe bağlı**
+  sütunlar mevcutsa ilgili analizler zenginleşir.
 - Tablolar arası eşleştirmede kullanılan kimlik ve kod sütunları (ör. `customer_id`, `product_id`, `invoice_id`,
   `hs_code`, `hs_code_prefix`) CSV ve Excel dosyalarından metin olarak okunur; baştaki sıfırlar korunur
   (`080222` ≠ `80222`). Aynı kodu tüm tablolarda aynı yazımla kullanın.
-- Tutar sütunlarında `_usd` son eki raporlama para birimini (varsayılan USD) ifade eder.
-- Sütun adları küçük harf ve alt çizgi ile yazılır. **Zorunlu** sütunlar eksikse tablo yüklenmez; **isteğe bağlı**
-  sütunlar mevcutsa ilgili analizler zenginleşir.
-- Ülke ve kategori filtreleri büyük/küçük harfe duyarsızdır; aynı ülke için tüm tablolarda aynı yazımı kullanın
-  (ör. her yerde `Almanya`).
+- Adı `_usd` ile biten sütunlar USD tutardır. Raporlama para birimi yalnızca USD olabilir; başka para birimindeki
+  tutarları dosyaya yazmadan önce çevirin.
+- Ülke, kategori ve müşteri filtreleri büyük/küçük harfe ve Türkçe `i/ı` farkına duyarsızdır (`italya`, `İTALYA` ile
+  eşleşir). Raporlarda ise her yazım ayrı satır olur; aynı ülke için tüm tablolarda aynı yazımı kullanın.
 - Tablo eksikse yalnızca o tabloya dayanan araçlar "veri yok" yanıtı döner; ajanlar bunu raporlarındaki
   `data_gaps` alanında belirtir.
+
+### Tarih, sayı ve CSV yazımı
+
+En güvenli yazım: UTF-8 CSV veya Excel, `YYYY-AA-GG` tarih, binlik ayırıcısız sayı (`1234.56`). ERP ve Excel çıktılarındaki
+yaygın yazımlar da okunur:
+
+| Konu | Kabul edilen yazımlar |
+|---|---|
+| CSV ayırıcısı | `,` `;` sekme veya `\|`; başlık satırından bulunur |
+| Karakter kodlaması | UTF-8 (BOM'lu veya BOM'suz), UTF-16, Windows-1254 |
+| Tarih | `2026-03-05`, `20260305`, `05.03.2026`, `05/03/2026`, `5 Mart 2026` |
+| Dönem (`period`) | `2026-03`, `202603`, `03.2026`, `Mart 2026` |
+| Sayı | `1234.56`, `1234,56`, `1.234,56`, `1,234.56` |
+
+- Yılı sonda olan tarihler **gün önce** okunur (`05/03/2026` → 5 Mart). Sütunda `03/25/2026` gibi ancak ay önce
+  okunabilecek değerler varsa sütunun tamamı ay önce okunur. Kullanılan sıra `validate-data` çıktısında yazar.
+- Ondalık ayırıcı, dosyadaki kesin değerlerden (`10,5` veya `1.234,56`) anlaşılır. `1.234` gibi iki türlü okunabilen
+  değerler ve kanıt yoksa uygulanan varsayım `validate-data` çıktısında uyarı olarak gösterilir.
+- Para birimi simgesi içeren tutarlar (`1.250 €`) okunmaz ve boş kabul edilir; simgeyi ayrı `currency` sütununda verin.
+- Okunamayan değerler tahmin edilmez: boş kabul edilir ve `validate-data` tarafından örnekleriyle listelenir.
 
 ## Tablolar
 
@@ -103,8 +123,9 @@ referansları (ör. `sales.customer_id` → `customers.customer_id`) kontrol ede
 | `overhead_cost_usd` | sayı | | Genel üretim giderleri |
 | `packaging_cost_usd` | sayı | | Ambalaj maliyeti |
 
-Bir satış satırının maliyeti, fatura ayına ait `unit_cost_usd` ile hesaplanır; o ay için kayıt yoksa
-`products.standard_cost_usd` kullanılır.
+Bir satış satırının maliyeti sırasıyla şunlardan bulunur: fatura ayına ait `unit_cost_usd`,
+`products.standard_cost_usd`, ürünün fatura ayından önceki son `unit_cost_usd` değeri. Hiçbiri yoksa satır marj hesabına
+girmez.
 
 ### `customers`
 
@@ -133,6 +154,17 @@ Bir satış satırının maliyeti, fatura ayına ait `unit_cost_usd` ile hesapla
 | `amount` | sayı | | Alacak para biriminde tutar |
 | `paid_date` | tarih | | Tahsilat tarihi (boş = açık) |
 | `paid_amount_usd` | sayı | | Tahsil edilen tutar (USD) |
+
+Açık bakiye şöyle hesaplanır:
+
+| `paid_date` | `paid_amount_usd` | Yorum |
+|---|---|---|
+| dolu | boş | Faturanın tamamı o tarihte tahsil edilmiştir |
+| dolu | dolu | Yazan tutar tahsil edilmiştir; kalanı açıktır |
+| boş | dolu | Tarihi yazılmamış kısmi tahsilat; açık bakiyeden düşülür |
+| boş | boş | Fatura açıktır |
+
+Vade tarihi olmayan açık alacaklar yaşlandırmada "Vade tarihi yok" satırında ayrıca gösterilir.
 
 ### `budget`
 
@@ -197,7 +229,7 @@ Bir satış satırının maliyeti, fatura ayına ait `unit_cost_usd` ile hesapla
 |---|---|---|---|
 | `date` | tarih | ✔ | Kur tarihi |
 | `currency` | metin | ✔ | Para birimi (EUR, GBP, TRY…) |
-| `rate_to_usd` | sayı | ✔ | 1 birim döviz = X USD |
+| `rate_to_usd` | sayı | ✔ | 1 birim döviz = X USD (EUR için yaklaşık 1'in üzerinde, TRY için 1'in çok altında) |
 
 ### `tariffs`
 
@@ -278,6 +310,10 @@ Bir satış satırının maliyeti, fatura ayına ait `unit_cost_usd` ile hesapla
 | `in_transit_qty` | sayı | | Yoldaki miktar |
 | `reorder_point` | sayı | | Yeniden sipariş noktası |
 | `safety_stock` | sayı | | Emniyet stoğu |
+
+Her depo için en son `snapshot_date` tarihli kayıtlar kullanılır. Bu yüzden her anlık görüntü, deponun stoktaki bütün
+ürünlerini içermelidir; son görüntüde bulunmayan ürünün o depoda stoğu yok sayılır. Yalnızca değişen ürünleri içeren
+dosyalar stoğu eksik gösterir.
 
 ### `production_capacity`
 
