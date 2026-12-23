@@ -10,9 +10,14 @@ from statsmodels.tsa.holtwinters import ExponentialSmoothing
 
 from export_intel.mcp_servers._common import (
     ExportMCPServer,
+    PeriodWindow,
     apply_sales_filters,
     as_list,
+    complete_periods,
     envelope,
+    match_key,
+    note_unmatched,
+    parse_date,
     records,
     run_server,
     safe_ratio,
@@ -53,16 +58,24 @@ Z_80 = 1.2816
 # ---------------------------------------------------------------------------
 
 
-def _period_series(frame: pd.DataFrame, value_column: str, frequency: str, end_date: str | None = None) -> pd.Series:
-    """Dönemsel toplam serisi; ilk satıştan analiz sonuna kadar boş dönemler 0 ile doldurulur."""
+def _window(frequency: str, start_date: str | None, end_date: str | None) -> PeriodWindow:
+    """Seçilen aralığın tam dönemleri; tüm satışların tarihlerine göre belirlenir."""
+    return complete_periods(store().sales()["invoice_date"], FREQ_CODE[frequency], start_date, end_date)
+
+
+def _period_series(frame: pd.DataFrame, value_column: str, frequency: str, window: PeriodWindow) -> pd.Series:
+    """Dönemsel toplam serisi; ilk satıştan son tam döneme kadar boş dönemler 0 ile doldurulur."""
     code = FREQ_CODE[frequency]
+    frame = frame[frame["invoice_date"].notna()]
     if frame.empty:
         return pd.Series(dtype=float)
-    periods = frame["invoice_date"].dt.to_period(code)
-    series = frame.groupby(periods)[value_column].sum()
-    last = pd.Timestamp(end_date).to_period(code) if end_date else series.index.max()
-    full = pd.period_range(series.index.min(), max(last, series.index.max()), freq=code)
-    return series.reindex(full, fill_value=0.0).astype(float)
+    series = frame.groupby(frame["invoice_date"].dt.to_period(code))[value_column].sum()
+    first = series.index.min()
+    if window.first is not None:
+        first = max(first, window.first)
+    if first > window.last:
+        return pd.Series(dtype=float)
+    return series.reindex(pd.period_range(first, window.last, freq=code), fill_value=0.0).astype(float)
 
 
 def _choose_method(length: int, season: int, requested: str) -> str:
@@ -152,7 +165,10 @@ def _forecast_one(series: pd.Series, horizon: int, season: int, method: str, cod
 def _groups(frame: pd.DataFrame, column: str, value_column: str, group_values: list[str] | None, max_groups: int) -> list[str]:
     wanted = as_list(group_values)
     if wanted:
-        return wanted
+        names = frame[column].dropna().astype(str).unique()
+        known = {match_key(name): name for name in names}
+        note_unmatched(column, [item for item in wanted if match_key(item) not in known], names)
+        return [known[match_key(item)] for item in wanted if match_key(item) in known]
     totals = frame.groupby(column)[value_column].sum().sort_values(ascending=False)
     return totals.head(max_groups).index.astype(str).tolist()
 
@@ -199,17 +215,20 @@ def forecast_sales(
     sönümlü Holt trendi (≥6 dönem), mevsimsel naif veya naif yöntem seçilir. Her grup için son 24
     dönemlik geçmiş, dönem bazında tahmin, %80 güven aralığı, geri test MAPE ve son eşdeğer döneme
     göre değişim döner. group_by='total' dışındaki seçeneklerde en yüksek cirolu max_groups grup
-    (veya group_values) tahmin edilir."""
+    (veya group_values) tahmin edilir. Tamamlanmamış son dönem geçmişe katılmaz; tahmin o dönemden başlar."""
     frame = apply_sales_filters(store().sales(), start_date, end_date, countries, product_categories)
     if frame.empty:
         return envelope([], notes=["Seçilen filtrelerle satış verisi bulunamadı."])
     value_column = METRIC_COLUMN[metric]
     season, code = SEASON_LENGTH[frequency], FREQ_CODE[frequency]
     horizon = max(1, min(int(horizon), 36))
+    window = _window(frequency, start_date, end_date)
 
     results: list[dict] = []
     if group_by == "total":
-        series = _period_series(frame, value_column, frequency, end_date)
+        series = _period_series(frame, value_column, frequency, window)
+        if series.empty:
+            return envelope([], notes=["Seçilen aralıkta tamamlanmış dönem yok.", *window.notes])
         results.append({"group": "Toplam", **_forecast_one(series, horizon, season, method, code)})
     else:
         column = GROUP_COLUMNS[group_by]
@@ -217,7 +236,7 @@ def forecast_sales(
             raise ValueError(f"Satış verisinde '{column}' sütunu yok.")
         for group in _groups(frame, column, value_column, group_values, max_groups):
             subset = frame[frame[column].astype(str) == group]
-            series = _period_series(subset, value_column, frequency, end_date)
+            series = _period_series(subset, value_column, frequency, window)
             if len(series) < 3:
                 results.append({"group": group, "skipped": "Yetersiz geçmiş veri (<3 dönem)"})
                 continue
@@ -229,7 +248,10 @@ def forecast_sales(
         frequency=frequency,
         horizon=horizon,
         group_by=group_by,
-        notes=["Güven aralıkları artıkların standart sapmasından türetilmiştir; yapısal kırılmaları yansıtmaz."],
+        notes=[
+            "Güven aralıkları artıkların standart sapmasından türetilmiştir; yapısal kırılmaları yansıtmaz.",
+            *window.notes,
+        ],
     )
 
 
@@ -261,9 +283,10 @@ def analyze_seasonality(
             for group in _groups(frame, column, value_column, group_values, max_groups)
         ]
 
+    window = _window("month", start_date, end_date)
     results = []
     for group, subset in targets:
-        series = _period_series(subset, value_column, "month", end_date)
+        series = _period_series(subset, value_column, "month", window)
         if len(series) < 6:
             results.append({"group": group, "skipped": "Yetersiz geçmiş veri (<6 ay)"})
             continue
@@ -290,7 +313,7 @@ def analyze_seasonality(
                 "yoy_growth_last_12m_pct": yoy,
             }
         )
-    return envelope(results, metric=metric, group_by=group_by)
+    return envelope(results, metric=metric, group_by=group_by, notes=window.notes)
 
 
 @mcp.tool()
@@ -306,7 +329,8 @@ def detect_anomalies(
 ) -> dict:
     """Robust z-skoru (medyan ve MAD) ile anomali tespiti. level='transaction' iken her satır kendi
     ürününün dağılımına göre değerlendirilir (ör. olağandışı düşük fiyat, aşırı iskonto, negatif marj);
-    'daily' / 'monthly' seviyelerinde toplam seri üzerinde olağandışı dönemler bulunur."""
+    'daily' / 'monthly' seviyelerinde toplam seri üzerinde olağandışı dönemler bulunur; aylık seviyede
+    tamamlanmamış son ay değerlendirilmez, satış olmayan aylar ciro ve miktarda 0 sayılır."""
     if metric == "gross_margin_pct":
         frame = sales_with_costs(store(), start_date, end_date, countries, product_categories, include_logistics=False)
     else:
@@ -354,14 +378,22 @@ def detect_anomalies(
             z_threshold=z_threshold,
         )
 
-    code = "D" if level == "daily" else "M"
-    periods = frame["invoice_date"].dt.to_period(code)
+    frame = frame[frame["invoice_date"].notna()]
+    periods = frame["invoice_date"].dt.to_period("D" if level == "daily" else "M")
     spec: dict[str, tuple[str, str]] = {"revenue": ("net_amount_usd", "sum"), "quantity": ("quantity", "sum")}
     if "discount_usd" in frame.columns:
         spec["discount"] = ("discount_usd", "sum")
     if "cogs_usd" in frame.columns:
         spec["cogs"] = ("cogs_usd", "sum")
     aggregated = frame.groupby(periods).agg(**spec)
+    notes: list[str] = []
+    if level == "monthly":
+        window = _window("month", start_date, end_date)
+        notes = window.notes
+        aggregated = aggregated[window.select(aggregated.index)]
+        if metric in METRIC_COLUMN and len(aggregated):
+            months = pd.period_range(aggregated.index.min(), window.last, freq="M")
+            aggregated = aggregated.reindex(months, fill_value=0.0)
     if metric == "revenue_usd":
         series = aggregated["revenue"]
     elif metric == "quantity":
@@ -384,6 +416,7 @@ def detect_anomalies(
     return envelope(
         {"summary": {"evaluated_periods": len(result), "anomalies": len(flagged)}, "rows": records(flagged, limit)},
         total_rows=len(flagged),
+        notes=notes,
         metric=metric,
         level=level,
         z_threshold=z_threshold,
@@ -645,8 +678,8 @@ def classify_abc_xyz(
     if frame.empty:
         return envelope({"summary": {}, "matrix": [], "rows": []}, notes=["Seçilen filtrelerle satış bulunamadı."])
 
-    first = pd.Period(start_date, "M") if start_date else frame["invoice_date"].min().to_period("M")
-    last = pd.Period(end_date, "M") if end_date else frame["invoice_date"].max().to_period("M")
+    first = parse_date(start_date).to_period("M") if start_date else frame["invoice_date"].min().to_period("M")
+    last = parse_date(end_date).to_period("M") if end_date else frame["invoice_date"].max().to_period("M")
     months = [str(period) for period in pd.period_range(first, last, freq="M")]
     monthly = (
         frame.assign(_month=frame["invoice_date"].dt.to_period("M").astype(str))

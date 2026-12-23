@@ -5,13 +5,16 @@ from typing import Literal
 import numpy as np
 import pandas as pd
 
-from export_intel.data.metrics import AGING_BUCKETS, open_receivables, payment_delays
+from export_intel.data.metrics import AGING_BUCKETS, UNDATED_BUCKET, open_receivables, payment_delays
 from export_intel.mcp_servers._common import (
     ExportMCPServer,
     apply_sales_filters,
+    complete_periods,
     envelope,
     filter_values,
     margin_table,
+    match_key,
+    parse_date,
     records,
     resolve_dimensions,
     run_server,
@@ -54,6 +57,11 @@ def _first_row(frame: pd.DataFrame) -> dict:
 def _open_receivables(as_of: pd.Timestamp) -> pd.DataFrame:
     """``as_of`` tarihinde açık (tamamen tahsil edilmemiş) faturalar."""
     return open_receivables(store().table("receivables"), as_of)
+
+
+def _as_of(value: str | None) -> pd.Timestamp:
+    """Alacak analizinin tarihi; verilmezse bugün."""
+    return parse_date(value, end=True).normalize() if value else pd.Timestamp.today().normalize()
 
 
 def _attach_customers(frame: pd.DataFrame, countries: list[str] | None) -> pd.DataFrame:
@@ -209,12 +217,29 @@ def get_budget_vs_actual(
     gerçekleşme oranı; bütçede hedef marj varsa gerçekleşen brüt marj ile karşılaştırma."""
     data_store = store()
     budget = data_store.table("budget")
-    start_period = str(pd.Timestamp(start_date).to_period("M"))
-    end_period = str(pd.Timestamp(end_date).to_period("M"))
-    budget = budget[(budget["period"] >= start_period) & (budget["period"] <= end_period)].copy()
+    start, end = parse_date(start_date).normalize(), parse_date(end_date, end=True).normalize()
+    start_month, end_month = start.to_period("M"), end.to_period("M")
+    budget = budget[(budget["period"] >= str(start_month)) & (budget["period"] <= str(end_month))].copy()
 
     actual = sales_with_costs(data_store, start_date, end_date, include_logistics=False)
     actual["period"] = actual["period_month"]
+    sales = data_store.sales()
+    for column in ("country", "product_category"):
+        # Bütçede 'ALMANYA', satışta 'Almanya' yazılması aynı pazarı iki satıra bölmesin.
+        if column in budget.columns and column in sales.columns:
+            names = {match_key(value): value for value in sales[column].dropna().unique()}
+            budget[column] = budget[column].map(lambda value, names=names: names.get(match_key(value), value))
+
+    # Bütçe tam aylar için yazılır; satışların tam kapsamadığı aylar gerçekleşmeyi olduğundan düşük gösterir.
+    last_complete = complete_periods(sales["invoice_date"], "M", None, end_date).last
+    incomplete = [start_month] if start > start_month.start_time else []
+    incomplete += [month for month in pd.period_range(last_complete + 1, end_month, freq="M") if month not in incomplete]
+    notes: list[str] = []
+    if incomplete:
+        notes.append(
+            f"Satış verisi şu ayları tam kapsamıyor: {', '.join(str(month) for month in incomplete)}. Bütçe tam ay "
+            "olduğundan bu aylarda gerçekleşme oranı olduğundan düşük görünür."
+        )
 
     dimensions: list[str] = []
     for item in group_by or []:
@@ -266,7 +291,9 @@ def get_budget_vs_actual(
     totals["achievement_pct"] = (
         totals["actual_revenue_usd"] / totals["target_revenue_usd"] * 100 if totals["target_revenue_usd"] else None
     )
-    return envelope({"totals": totals, "rows": records(merged, limit)}, total_rows=len(merged), group_by=dimensions)
+    return envelope(
+        {"totals": totals, "rows": records(merged, limit)}, total_rows=len(merged), group_by=dimensions, notes=notes
+    )
 
 
 @mcp.tool()
@@ -279,19 +306,25 @@ def get_receivables_aging(
     """Alacak yaşlandırma raporu: belirtilen tarihte açık alacakların vade dilimlerine
     (vadesi gelmemiş, 1-30, 31-60, 61-90, 90+ gün) göre müşteri bazında dağılımı, vadesi geçmiş tutar
     ve kredi limiti kullanım oranı. as_of_date verilmezse bugün kullanılır."""
-    as_of = pd.Timestamp(as_of_date) if as_of_date else pd.Timestamp.today().normalize()
+    as_of = _as_of(as_of_date)
     receivables = _open_receivables(as_of)
     receivables = filter_values(receivables, "customer_id", customer_ids)
     receivables = _attach_customers(receivables, countries)
     if receivables.empty:
         return envelope({"totals_by_bucket": {}, "rows": []}, total_rows=0, as_of=as_of.date().isoformat())
 
-    label_columns = [c for c in ("customer_id", "customer_name", "country") if c in receivables.columns]
     pivot = receivables.pivot_table(
-        index=label_columns, columns="aging_bucket", values="open_usd", aggfunc="sum", fill_value=0
+        index="customer_id", columns="aging_bucket", values="open_usd", aggfunc="sum", fill_value=0
     )
-    pivot = pivot.reindex(columns=AGING_BUCKETS, fill_value=0).reset_index()
-    pivot["total_open_usd"] = pivot[AGING_BUCKETS].sum(axis=1)
+    has_undated = bool((receivables["aging_bucket"] == UNDATED_BUCKET).any())
+    buckets = [*AGING_BUCKETS, UNDATED_BUCKET] if has_undated else AGING_BUCKETS
+    pivot = pivot.reindex(columns=buckets, fill_value=0).reset_index()
+    # Ad ve ülke sonradan eklenir; gruplama anahtarı olsalardı müşteri ana verisinde bulunmayan müşteriler düşerdi.
+    for position, label in enumerate(("customer_name", "country"), start=1):
+        if label in receivables.columns:
+            labels = receivables.groupby("customer_id")[label].first()
+            pivot.insert(min(position, len(pivot.columns)), label, pivot["customer_id"].map(labels))
+    pivot["total_open_usd"] = pivot[buckets].sum(axis=1)
     pivot["overdue_usd"] = pivot[AGING_BUCKETS[1:]].sum(axis=1)
     pivot["overdue_ratio_pct"] = safe_ratio(pivot["overdue_usd"], pivot["total_open_usd"]) * 100
     max_overdue = receivables.groupby("customer_id")["days_overdue"].max().rename("max_days_overdue")
@@ -302,7 +335,7 @@ def get_receivables_aging(
         pivot["credit_utilization_pct"] = safe_ratio(pivot["total_open_usd"], pivot["credit_limit_usd"]) * 100
     pivot = pivot.sort_values("overdue_usd", ascending=False)
 
-    totals = receivables.groupby("aging_bucket")["open_usd"].sum().reindex(AGING_BUCKETS, fill_value=0).to_dict()
+    totals = receivables.groupby("aging_bucket")["open_usd"].sum().reindex(buckets, fill_value=0).to_dict()
     totals["total_open_usd"] = float(receivables["open_usd"].sum())
     return envelope(
         {"totals_by_bucket": totals, "rows": records(pivot, limit)},
@@ -351,11 +384,11 @@ def get_payment_behavior(
 
     dso = None
     if end_date and start_date and not period.empty:
-        end = pd.Timestamp(end_date)
+        end = parse_date(end_date, end=True).normalize()
         open_at_end = _open_receivables(end)
         open_at_end = open_at_end[open_at_end["invoice_id"].isin(receivables["invoice_id"])]
         invoiced = period["amount_usd"].sum()
-        days = max((end - pd.Timestamp(start_date)).days + 1, 1)
+        days = max((end - parse_date(start_date).normalize()).days + 1, 1)
         dso = float(open_at_end["open_usd"].sum() / invoiced * days) if invoiced else None
 
     return envelope(
@@ -415,7 +448,7 @@ def get_collection_forecast(
     if history_months < 1:
         raise ValueError("history_months en az 1 olmalıdır.")
 
-    as_of = pd.Timestamp(as_of_date).normalize() if as_of_date else pd.Timestamp.today().normalize()
+    as_of = _as_of(as_of_date)
     labels, starts, ends = _collection_periods(as_of, frequency, horizon_periods)
     open_items = filter_values(_open_receivables(as_of), "customer_id", customer_ids)
     open_items = _attach_customers(open_items, countries)

@@ -9,8 +9,11 @@ from export_intel.mcp_servers._common import (
     PERIOD_FREQUENCIES,
     add_period,
     apply_sales_filters,
+    complete_periods,
     envelope,
     filter_values,
+    parse_date,
+    past_dates,
     pct_change,
     records,
     resolve_dimensions,
@@ -109,8 +112,10 @@ def get_sales_timeseries(
     limit: int = 500,
 ) -> dict:
     """Seçilen metriğin dönemsel zaman serisini döndürür. split_by ile (ör. country,
-    product_category) her dönem ayrıca kırılabilir. Boş dönemler 0 ile doldurulur."""
+    product_category) her dönem ayrıca kırılabilir. Ay ve daha uzun dönemlerde, istenen aralığın satış verisi
+    olan bölümündeki boş dönemler 0 ile doldurulur; son dönem tamamlanmamışsa notlarda belirtilir."""
     frame = _sales(start_date, end_date, countries, product_categories, product_ids, customer_ids)
+    frame = frame[frame["invoice_date"].notna()]
     frame = add_period(frame, "invoice_date", frequency)
     frame, split_columns = resolve_dimensions(frame, [split_by] if split_by else None, "invoice_date")
     summary = summarize_sales(frame, ["period", *split_columns])[["period", *split_columns, metric]]
@@ -119,10 +124,21 @@ def get_sales_timeseries(
         return envelope([], total_rows=0, metric=metric, frequency=frequency)
 
     code = PERIOD_FREQUENCIES[frequency]
+    notes: list[str] = []
     if frequency in {"month", "quarter", "year"}:
-        full_index = pd.period_range(
-            frame["invoice_date"].min().to_period(code), frame["invoice_date"].max().to_period(code), freq=code
-        ).astype(str)
+        # Aralık tüm satışların kapsamına göre belirlenir; aksi halde satışı kesilen bir ülkenin serisi son
+        # satışında biter ve sıfıra düştüğü görülmez.
+        dates = past_dates(store().sales()["invoice_date"])
+        first, last = frame["invoice_date"].min(), dates.max()
+        if start_date:
+            first = max(parse_date(start_date), dates.min())
+        if end_date:
+            last = min(parse_date(end_date, end=True), last)
+        if first > last:
+            return envelope([], total_rows=0, metric=metric, frequency=frequency)
+        full_index = pd.period_range(first.to_period(code), last.to_period(code), freq=code).astype(str)
+        if partial := complete_periods(dates, code, None, end_date).partial:
+            notes.append(f"Son dönem ({partial}) tamamlanmadı; önceki dönemlerle doğrudan karşılaştırmayın.")
         if split_columns:
             pivot = summary.pivot_table(index="period", columns=split_columns, values=metric, aggfunc="sum")
             pivot = pivot.reindex(full_index, fill_value=0).fillna(0)
@@ -132,7 +148,7 @@ def get_sales_timeseries(
             summary = summary.set_index("period").reindex(full_index, fill_value=0).rename_axis("period").reset_index()
 
     summary = summary.sort_values(["period", *split_columns])
-    return envelope(records(summary, limit), total_rows=len(summary), metric=metric, frequency=frequency)
+    return envelope(records(summary, limit), total_rows=len(summary), metric=metric, frequency=frequency, notes=notes)
 
 
 @mcp.tool()

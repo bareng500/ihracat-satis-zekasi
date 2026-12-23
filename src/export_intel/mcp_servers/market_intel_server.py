@@ -13,6 +13,8 @@ from export_intel.mcp_servers._common import (
     envelope,
     filter_dates,
     filter_values,
+    match_keys,
+    past_dates,
     records,
     run_server,
     safe_ratio,
@@ -28,11 +30,43 @@ mcp = ExportMCPServer(
 )
 
 
+#: Yıl başında/sonunda satış olmamasının veri eksikliği sayılmadığı gün sayısı.
+YEAR_EDGE_DAYS = 15
+
+
 def _keys(frame: pd.DataFrame) -> pd.DataFrame:
     return frame.assign(
-        country_key=frame["country"].astype(str).str.casefold(),
-        category_key=frame["product_category"].astype(str).str.casefold(),
+        country_key=match_keys(frame["country"]),
+        category_key=match_keys(frame["product_category"]),
     )
+
+
+def _analysis_year(market: pd.DataFrame, year: int | None) -> tuple[int, list[str]]:
+    """Analiz yılı ve satış verisinin o yılı tam kapsamadığına dair not.
+
+    Yıl verilmezse pazar verisi ile satış verisinin ikisinde de bulunan son yıl seçilir: henüz satışı olmayan bir
+    tahmin yılı seçilseydi pazar payı her yerde 0 görünürdü.
+    """
+    dates = past_dates(store().sales()["invoice_date"])
+    if year is None:
+        years = sorted({int(value) for value in market["year"].dropna()})
+        if not years:
+            raise ValueError("Pazar verisinde geçerli yıl yok.")
+        with_sales = set(dates.dt.year)
+        year = next((value for value in reversed(years) if value in with_sales), years[-1])
+    year = int(year)
+    start, end = pd.Timestamp(year, 1, 1), pd.Timestamp(year, 12, 31)
+    notes: list[str] = []
+    if dates.empty or dates.max() < start or dates.min() >= end + pd.Timedelta(days=1):
+        notes.append(f"{year} yılına ait satış verisi yok; pazar payı 0 görünür.")
+    else:
+        covered_from, covered_to = max(dates.min().normalize(), start), min(dates.max().normalize(), end)
+        if (covered_from - start).days > YEAR_EDGE_DAYS or (end - covered_to).days > YEAR_EDGE_DAYS:
+            notes.append(
+                f"Satış verisi {year} yılının yalnızca {covered_from.date()} → {covered_to.date()} bölümünü kapsıyor; "
+                "pazar büyüklüğü tam yıl olduğu için pazar payları olduğundan düşük görünür."
+            )
+    return year, notes
 
 
 def _our_revenue_by_year(year: int, countries: list[str] | None, product_categories: list[str] | None) -> pd.DataFrame:
@@ -152,16 +186,16 @@ def get_market_share_estimate(
     limit: int = 200,
 ) -> dict:
     """Seçilen yıl için tahmini pazar payı: şirketin ülke × kategori cirosu / pazar büyüklüğü.
-    year verilmezse pazar verisindeki en son yıl kullanılır."""
+    year verilmezse hem pazar hem satış verisi bulunan son yıl kullanılır."""
     market = store().table("market_data")
-    year = int(year or market["year"].max())
+    year, notes = _analysis_year(market, year)
     market = filter_values(market[market["year"] == year], "country", countries)
     market = _keys(filter_values(market, "product_category", product_categories))
     ours = _our_revenue_by_year(year, countries, product_categories)
     merged = market.merge(ours, on=["country_key", "category_key"], how="left").fillna({"our_revenue_usd": 0})
     merged["market_share_pct"] = safe_ratio(merged["our_revenue_usd"], merged["market_size_usd"]) * 100
     merged = merged.drop(columns=["country_key", "category_key"]).sort_values("market_size_usd", ascending=False)
-    return envelope(records(merged, limit), total_rows=len(merged), year=year)
+    return envelope(records(merged, limit), total_rows=len(merged), year=year, notes=notes)
 
 
 @mcp.tool()
@@ -172,9 +206,10 @@ def get_market_attractiveness(
 ) -> dict:
     """Pazar cazibesi skoru (0-100): pazar büyüklüğü (%40), pazar büyümesi (%40) ve büyüme alanı
     (düşük mevcut pay, %20) bileşenlerinin yüzdelik sıralamalarından hesaplanır. Şirketin mevcut
-    olmadığı pazarlar 'present=false' olarak işaretlenir."""
+    olmadığı pazarlar 'present=false' olarak işaretlenir. year verilmezse hem pazar hem satış verisi bulunan son
+    yıl kullanılır."""
     market = store().table("market_data")
-    year = int(year or market["year"].max())
+    year, notes = _analysis_year(market, year)
     market = _keys(filter_values(market[market["year"] == year], "product_category", product_categories))
     if market.empty:
         return envelope([], total_rows=0, year=year)
@@ -190,7 +225,7 @@ def get_market_attractiveness(
     merged["attractiveness_score"] = (0.4 * size_score + 0.4 * growth_score + 0.2 * headroom_score.clip(0, 1)) * 100
     merged["present"] = merged["our_revenue_usd"] > 0
     merged = merged.drop(columns=["country_key", "category_key"]).sort_values("attractiveness_score", ascending=False)
-    return envelope(records(merged, limit), total_rows=len(merged), year=year)
+    return envelope(records(merged, limit), total_rows=len(merged), year=year, notes=notes)
 
 
 def main() -> None:

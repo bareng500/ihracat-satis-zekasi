@@ -5,11 +5,16 @@ from typing import Literal
 import numpy as np
 import pandas as pd
 
+from export_intel.data.metrics import open_receivables
 from export_intel.mcp_servers._common import (
     ExportMCPServer,
     envelope,
     filter_dates,
     filter_values,
+    match_key,
+    match_keys,
+    parse_date,
+    past_dates,
     records,
     run_server,
     safe_ratio,
@@ -26,8 +31,23 @@ mcp = ExportMCPServer(
 )
 
 
-def _as_of(value: str | None, sales: pd.DataFrame) -> pd.Timestamp:
-    return pd.Timestamp(value) if value else sales["invoice_date"].max()
+#: Kapanmış fırsat durumları (karşılaştırma anahtarı olarak).
+CLOSED_STATUSES = frozenset(
+    match_key(status)
+    for status in (
+        "won", "lost", "closed", "closed won", "closed lost", "cancelled",
+        "kazanıldı", "kaybedildi", "kapandı", "kapatıldı", "iptal", "iptal edildi",
+    )
+)
+
+
+def _as_of(value: str | None) -> pd.Timestamp:
+    """Analiz tarihinin gün sonu. Verilmezse (ülke filtresinden bağımsız) satış verisindeki son fatura günü:
+    filtrelenmiş satışların son günü alınsaydı, satışı tamamen kesilmiş bir ülkede hiçbir müşteri riskli görünmezdi."""
+    day = parse_date(value, end=True) if value else past_dates(store().sales()["invoice_date"]).max()
+    if pd.isna(day):
+        raise ValueError("Satış tablosunda geçerli fatura tarihi yok.")
+    return day.normalize() + pd.Timedelta(days=1) - pd.Timedelta(microseconds=1)
 
 
 def _score(series: pd.Series, higher_is_better: bool = True) -> pd.Series:
@@ -85,8 +105,9 @@ def get_customers(
 @mcp.tool()
 def get_customer_profile(customer_id: str) -> dict:
     """Tek bir müşterinin 360° profili: ana kart, yaşam boyu ve son 12 ay satışları, en çok aldığı
-    ürünler, açık fırsatlar, son etkileşimler ve açık alacak toplamı."""
+    ürünler, fırsatlar, son etkileşimler ve bugün itibarıyla açık alacak toplamı."""
     data_store = store()
+    customer_id = str(customer_id).strip()
     profile: dict = {}
 
     if data_store.has("customers"):
@@ -102,7 +123,9 @@ def get_customer_profile(customer_id: str) -> dict:
         last_date = own["invoice_date"].max()
         last_12m = own[own["invoice_date"] > last_date - pd.DateOffset(months=12)]
         top_products = (
-            own.groupby([c for c in ("product_id", "product_name", "product_category") if c in own.columns])
+            own.groupby(
+                [c for c in ("product_id", "product_name", "product_category") if c in own.columns], dropna=False
+            )
             .agg(revenue_usd=("net_amount_usd", "sum"), quantity=("quantity", "sum"))
             .reset_index()
             .sort_values("revenue_usd", ascending=False)
@@ -131,10 +154,14 @@ def get_customer_profile(customer_id: str) -> dict:
     if data_store.has("receivables"):
         receivables = data_store.table("receivables")
         own_rec = receivables[receivables["customer_id"].astype(str) == str(customer_id)]
-        paid = own_rec["paid_amount_usd"].fillna(0) if "paid_amount_usd" in own_rec.columns else 0
-        profile["open_receivables_usd"] = float((own_rec["amount_usd"] - paid).clip(lower=0).sum())
+        open_items = open_receivables(own_rec, pd.Timestamp.today().normalize())
+        profile["open_receivables_usd"] = float(open_items["open_usd"].sum())
+        profile["overdue_receivables_usd"] = float(open_items.loc[open_items["days_overdue"] > 0, "open_usd"].sum())
 
-    return envelope(profile, customer_id=customer_id)
+    notes = []
+    if not profile.get("master") and not profile["sales"]:
+        notes.append(f"'{customer_id}' kimlikli müşteri ne müşteri ana verisinde ne de satışlarda bulundu.")
+    return envelope(profile, customer_id=customer_id, notes=notes)
 
 
 @mcp.tool()
@@ -149,7 +176,7 @@ def get_rfm_metrics(
     Yeni / Gelişen, Potansiyel, Kaybedilmemesi Gerekenler, Risk Altında, Kayıp / Uykuda).
     Ayrıca segment bazında özet döner."""
     sales = store().sales()
-    as_of = _as_of(as_of_date, sales)
+    as_of = _as_of(as_of_date)
     window = sales[
         (sales["invoice_date"] > as_of - pd.DateOffset(months=lookback_months)) & (sales["invoice_date"] <= as_of)
     ]
@@ -209,8 +236,7 @@ def get_pipeline(
     group_by seçenekleri: stage, country, product_category, customer_id, expected_close_month."""
     opportunities = store().table("opportunities")
     if not include_closed and "status" in opportunities.columns:
-        closed = {"won", "lost", "kazanıldı", "kaybedildi", "closed", "kapandı"}
-        opportunities = opportunities[~opportunities["status"].astype(str).str.casefold().isin(closed)]
+        opportunities = opportunities[~match_keys(opportunities["status"]).isin(CLOSED_STATUSES)]
     opportunities = filter_values(opportunities, "stage", stages)
     opportunities = filter_values(opportunities, "country", countries)
     opportunities = filter_dates(opportunities, "expected_close_date", close_start, close_end).copy()
@@ -281,7 +307,7 @@ def get_order_trend_signals(
     İşaretler: 'Sipariş durdu', 'Belirgin düşüş (≥%30)', 'Gecikmiş yeniden sipariş'.
     Sonuçlar risk altındaki ciroya göre sıralanır."""
     sales = filter_values(store().sales(), "country", countries)
-    as_of = _as_of(as_of_date, sales)
+    as_of = _as_of(as_of_date)
     current_start = as_of - pd.DateOffset(months=window_months)
     previous_start = as_of - pd.DateOffset(months=2 * window_months)
     history = sales[sales["invoice_date"] <= as_of]
@@ -369,7 +395,7 @@ def get_cohort_retention(
         raise ValueError("max_periods 2 ile 40 arasında olmalıdır.")
 
     sales = filter_values(store().sales(), "country", countries)
-    as_of = _as_of(as_of_date, sales)
+    as_of = _as_of(as_of_date)
     sales = sales[(sales["invoice_date"] <= as_of) & sales["invoice_date"].notna()]
     if sales.empty:
         return envelope({"summary": {}, "cohorts": []}, total_rows=0, notes=["Seçilen filtrelerle satış bulunamadı."])

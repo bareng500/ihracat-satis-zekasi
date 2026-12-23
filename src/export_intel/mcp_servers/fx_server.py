@@ -5,13 +5,15 @@ from typing import Literal
 import numpy as np
 import pandas as pd
 
+from export_intel.data.metrics import open_receivables
 from export_intel.mcp_servers._common import (
     ExportMCPServer,
     add_period,
     apply_sales_filters,
-    as_list,
     envelope,
     filter_dates,
+    filter_values,
+    parse_date,
     records,
     run_server,
     safe_ratio,
@@ -31,11 +33,15 @@ mcp = ExportMCPServer(
 def _rates(currencies: list[str] | None, start_date: str | None, end_date: str | None) -> pd.DataFrame:
     rates = store().table("fx_rates")
     rates["currency"] = rates["currency"].astype(str).str.upper()
+    rates = filter_values(rates, "currency", currencies)
     rates = filter_dates(rates, "date", start_date, end_date)
-    wanted = [item.upper() for item in as_list(currencies)]
-    if wanted:
-        rates = rates[rates["currency"].isin(wanted)]
     return rates.sort_values("date")
+
+
+def _observations_per_year(dates: pd.Index) -> float:
+    """Yıllıklandırma katsayısı: iş günü kurlarında 252, haftalık/aylık kurlarda gözlem aralığına göre."""
+    gap = float(pd.Series(dates).diff().dt.days.median())
+    return 252.0 if gap <= 4 else 365.25 / gap
 
 
 def _rate_on(currency: str, on_date: pd.Timestamp | None) -> float:
@@ -96,7 +102,7 @@ def get_fx_volatility(
                 "start_rate": series.iloc[0],
                 "end_rate": series.iloc[-1],
                 "period_change_pct": (series.iloc[-1] / series.iloc[0] - 1) * 100,
-                "annualized_volatility_pct": returns.std() * np.sqrt(252) * 100,
+                "annualized_volatility_pct": returns.std() * np.sqrt(_observations_per_year(series.index)) * 100,
                 "max_daily_drop_pct": returns.min() * 100,
                 "max_daily_rise_pct": returns.max() * 100,
                 "min_rate": series.min(),
@@ -134,19 +140,13 @@ def get_currency_exposure(start_date: str | None = None, end_date: str | None = 
     revenue = revenue.sort_values("revenue_usd", ascending=False)
 
     receivables_rows: list[dict] = []
+    as_of = parse_date(end_date, end=True) if end_date else pd.Timestamp.today().normalize()
     if data_store.has("receivables"):
-        receivables = data_store.table("receivables")
-        as_of = pd.Timestamp(end_date) if end_date else pd.Timestamp.today().normalize()
-        receivables = receivables[receivables["invoice_date"] <= as_of].copy()
-        paid = receivables["paid_amount_usd"].fillna(0) if "paid_amount_usd" in receivables.columns else 0.0
-        if "paid_date" in receivables.columns and isinstance(paid, pd.Series):
-            paid = paid.where(receivables["paid_date"].notna() & (receivables["paid_date"] <= as_of), 0.0)
-        receivables["open_usd"] = (receivables["amount_usd"] - paid).clip(lower=0)
+        receivables = open_receivables(data_store.table("receivables"), as_of)
         if "currency" not in receivables.columns:
             receivables["currency"] = "USD"
         open_by_currency = (
-            receivables[receivables["open_usd"] > 0]
-            .assign(currency=lambda f: f["currency"].astype(str).str.upper())
+            receivables.assign(currency=lambda f: f["currency"].astype(str).str.upper())
             .groupby("currency")["open_usd"]
             .sum()
             .reset_index()
@@ -157,13 +157,14 @@ def get_currency_exposure(start_date: str | None = None, end_date: str | None = 
     return envelope(
         {"revenue_by_currency": records(revenue, None), "open_receivables_by_currency": receivables_rows},
         period=f"{start_date or 'başlangıç'} → {end_date or 'son'}",
+        receivables_as_of=as_of.date().isoformat(),
     )
 
 
 @mcp.tool()
 def convert_amount(amount: float, from_currency: str, to_currency: str, on_date: str | None = None) -> dict:
     """Bir tutarı, belirtilen tarihteki (veya öncesindeki en yakın) kurla başka bir para birimine çevirir."""
-    when = pd.Timestamp(on_date) if on_date else None
+    when = parse_date(on_date, end=True) if on_date else None
     from_rate = _rate_on(from_currency, when)
     to_rate = _rate_on(to_currency, when)
     converted = amount * from_rate / to_rate

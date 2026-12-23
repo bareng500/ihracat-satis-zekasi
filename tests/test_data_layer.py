@@ -9,15 +9,25 @@ import pandas as pd
 import pytest
 
 from export_intel.data import DataNotAvailableError, DataSchemaError, DataStore
-from export_intel.data.filters import apply_sales_filters, as_list, filter_dates, filter_values
+from export_intel.data.filters import (
+    apply_sales_filters,
+    as_list,
+    collect_filter_notes,
+    filter_dates,
+    filter_values,
+    match_key,
+)
 from export_intel.data.metrics import (
+    UNDATED_BUCKET,
     logistics_cost_by_invoice,
     margin_table,
+    open_receivables,
     pct_change,
     safe_ratio,
     sales_with_costs,
     summarize_sales,
 )
+from export_intel.data.periods import complete_periods
 from export_intel.data.store import to_datetimes, to_period_strings
 
 # ---------------------------------------------------------------------------
@@ -128,8 +138,7 @@ def test_mixed_date_formats_are_not_lost(tmp_path) -> None:
     assert pd.isna(dates.iloc[3])
 
 
-@pytest.mark.filterwarnings("ignore:Parsing dates in:UserWarning")
-def test_to_datetimes_falls_back_to_inferred_format() -> None:
+def test_to_datetimes_reads_day_first_and_keeps_datetimes() -> None:
     values = pd.Series(["15.03.2026", "16.03.2026", None], dtype=object)
     assert to_datetimes(values).iloc[:2].tolist() == [pd.Timestamp("2026-03-15"), pd.Timestamp("2026-03-16")]
     already = pd.Series(pd.to_datetime(["2026-01-01"]))
@@ -202,6 +211,41 @@ def test_filter_values_is_case_insensitive() -> None:
     frame = pd.DataFrame({"country": ["Almanya", "FRANSA", "İtalya"]})
     assert filter_values(frame, "country", ["almanya", "fransa"])["country"].tolist() == ["Almanya", "FRANSA"]
     assert len(filter_values(frame, "country", None)) == 3
+
+
+def test_filter_values_ignores_turkish_dotted_i_differences() -> None:
+    frame = pd.DataFrame({"country": ["İtalya", "Irak", "İRAN", "Kıbrıs", None]})
+    wanted = ["italya", "IRAK", "İran", "KIBRIS"]
+    assert filter_values(frame, "country", wanted)["country"].tolist() == ["İtalya", "Irak", "İRAN", "Kıbrıs"]
+    assert match_key(" Güney  Kore ") == match_key("GÜNEY KORE")
+    assert match_key("İtalya") == match_key("ITALYA") == match_key("I\u0307talya")
+
+
+def test_unmatched_filter_values_are_explained() -> None:
+    frame = pd.DataFrame(
+        {
+            "invoice_date": pd.to_datetime(["2026-01-05", "2026-02-05"]),
+            "country": ["Almanya", "Fransa"],
+            "product_category": ["Vana", "Pompa"],
+        }
+    )
+    with collect_filter_notes() as notes:
+        result = apply_sales_filters(frame, countries=["Germany", "fransa"])
+    assert result["country"].tolist() == ["Fransa"]
+    assert len(notes) == 1
+    assert "Germany" in notes[0] and "Almanya, Fransa" in notes[0]
+
+    # Değer veride var ama seçilen tarihte satışı yok: "veride yok" denmez.
+    with collect_filter_notes() as notes:
+        assert apply_sales_filters(frame, "2026-02-01", None, countries=["Almanya"]).empty
+        assert apply_sales_filters(frame, countries=["Almanya"], product_categories=["Pompa"]).empty
+    assert notes == []
+
+    many = pd.DataFrame({"product_id": [f"P{index:03d}" for index in range(100)]})
+    with collect_filter_notes() as notes:
+        filter_values(many, "product_id", ["P0077"])
+    assert "Benzer değerler" in notes[0] and "P007" in notes[0]
+    filter_values(frame, "country", ["Germany"])  # toplayıcı yokken not tutulmaz
 
 
 def test_apply_sales_filters_combines_conditions() -> None:
@@ -318,6 +362,111 @@ def test_missing_costs_are_flagged(make_store) -> None:
     assert frame["cost_source_missing"].tolist() == [True]
     assert frame["cogs_usd"].tolist() == [0.0]
     assert frame["logistics_cost_usd"].tolist() == [0.0]  # sevkiyat tablosu yok
+
+
+def test_last_known_monthly_cost_is_the_final_fallback(make_store) -> None:
+    def sale(invoice: str, day: str, product: str) -> dict:
+        return {"invoice_id": invoice, "invoice_date": day, "customer_id": "C1", "product_id": product,
+                "country": "Almanya", "quantity": 1, "net_amount_usd": 100.0}
+
+    data_store = make_store(
+        {
+            "sales": [
+                sale("I1", "2025-12-10", "P1"),  # ilk maliyetten önce → bilinmiyor
+                sale("I2", "2026-01-10", "P1"),  # ayın maliyeti
+                sale("I3", "2026-04-10", "P1"),  # Şubat maliyeti taşınır
+                sale("I4", "2026-04-10", "P2"),  # hiç maliyeti yok
+            ],
+            "product_costs": [
+                {"product_id": "P1", "period": "2026-01", "unit_cost_usd": 50.0},
+                {"product_id": "P1", "period": "2026-02", "unit_cost_usd": 55.0},
+                {"product_id": "P1", "period": "2026-06", "unit_cost_usd": 70.0},
+            ],
+        }
+    )
+    frame = sales_with_costs(data_store).set_index("invoice_id")
+    assert frame["cogs_usd"].to_dict() == {"I1": 0.0, "I2": 50.0, "I3": 55.0, "I4": 0.0}
+    assert frame["cost_source_missing"].to_dict() == {"I1": True, "I2": False, "I3": False, "I4": True}
+
+
+# ---------------------------------------------------------------------------
+# Alacaklar
+# ---------------------------------------------------------------------------
+
+
+def _receivables(*rows: tuple) -> pd.DataFrame:
+    frame = pd.DataFrame(rows, columns=["invoice_id", "due_date", "paid_date", "paid_amount_usd"])
+    frame["due_date"], frame["paid_date"] = to_datetimes(frame["due_date"]), to_datetimes(frame["paid_date"])
+    frame["paid_amount_usd"] = pd.to_numeric(frame["paid_amount_usd"])
+    return frame.assign(invoice_date=pd.Timestamp("2026-01-01"), customer_id="C1", amount_usd=100.0)
+
+
+def test_open_receivables_payment_rules() -> None:
+    receivables = _receivables(
+        ("tarih ve tutar", "2026-02-01", "2026-02-10", 100.0),
+        ("yalnız tarih", "2026-02-01", "2026-02-10", None),  # tamamı ödenmiş sayılır
+        ("kısmi", "2026-02-01", "2026-02-10", 40.0),
+        ("tarihsiz kısmi", "2026-02-01", None, 30.0),
+        ("sonradan ödenmiş", "2026-02-01", "2026-04-01", 100.0),
+        ("açık", "2026-03-30", None, None),
+        ("vadesiz", None, None, None),
+    )
+    result = open_receivables(receivables, pd.Timestamp("2026-03-15")).set_index("invoice_id")
+    assert result["open_usd"].to_dict() == {
+        "kısmi": 60.0, "tarihsiz kısmi": 70.0, "sonradan ödenmiş": 100.0, "açık": 100.0, "vadesiz": 100.0,
+    }
+    assert result.loc["açık", "aging_bucket"] == "Vadesi gelmemiş"
+    assert result.loc["kısmi", "aging_bucket"] == "31-60"
+    assert result.loc["vadesiz", "aging_bucket"] == UNDATED_BUCKET
+
+
+def test_open_receivables_without_payment_amount_column() -> None:
+    receivables = _receivables(("ödenmiş", "2026-02-01", "2026-02-10", None), ("açık", "2026-02-01", None, None))
+    result = open_receivables(receivables.drop(columns=["paid_amount_usd"]), pd.Timestamp("2026-03-15"))
+    assert result["invoice_id"].tolist() == ["açık"]
+    result = open_receivables(receivables.drop(columns=["paid_date"]), pd.Timestamp("2026-03-15"))
+    assert result["open_usd"].tolist() == [100.0, 100.0]
+
+
+# ---------------------------------------------------------------------------
+# Dönem tamlığı
+# ---------------------------------------------------------------------------
+
+
+def _daily(start: str, end: str) -> pd.Series:
+    return pd.Series(pd.date_range(start, end, freq="D"))
+
+
+def test_last_period_is_excluded_when_data_stops_mid_month() -> None:
+    window = complete_periods(_daily("2025-01-01", "2026-03-12"), "M")
+    assert str(window.last) == "2026-02" and str(window.partial) == "2026-03"
+    assert "2026-03-12" in window.notes[0]
+    assert str(complete_periods(_daily("2025-01-01", "2026-03-12"), "Q").last) == "2025Q4"
+
+    # Ayın son günleri tatile denk gelmiş olabilir.
+    assert str(complete_periods(_daily("2025-01-01", "2026-03-27"), "M").last) == "2026-03"
+
+
+def test_monthly_stamped_data_is_complete() -> None:
+    dates = pd.Series(pd.date_range("2025-01-01", "2026-03-01", freq="MS"))
+    window = complete_periods(dates, "M")
+    assert str(window.last) == "2026-03" and window.partial is None
+
+
+def test_requested_range_limits_periods() -> None:
+    dates = _daily("2025-01-01", "2026-03-31")
+    window = complete_periods(dates, "M", "2025-02-10", "2026-01-15")
+    assert (str(window.first), str(window.last)) == ("2025-03", "2025-12")
+    assert len(window.notes) == 2
+    # Bitiş tarihi verinin sonundan ileride: olmayan aylar 0 satış sayılmaz.
+    assert str(complete_periods(dates, "M", None, "2026-12-31").last) == "2026-03"
+
+
+def test_future_dated_invoice_does_not_shift_the_window() -> None:
+    dates = pd.concat([_daily("2025-01-01", "2026-03-31"), pd.Series([pd.Timestamp("2062-03-31")])])
+    assert str(complete_periods(dates, "M").last) == "2026-03"
+    with pytest.raises(ValueError, match="geçerli fatura tarihi"):
+        complete_periods(pd.Series([pd.NaT]), "M")
 
 
 def test_summarize_sales(margin_store) -> None:

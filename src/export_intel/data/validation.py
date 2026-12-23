@@ -4,8 +4,10 @@ Ajanlar çalıştırılmadan önce şirket verisinin analizlere uygun olup olmad
 
 - tablo dosyalarının varlığı ve okunabilirliği, zorunlu sütunlar,
 - tarih, dönem ve sayı sütunlarında okunamayan (boşa düşen) değerler,
-- zorunlu sütunlarda boş değerler ve birincil anahtar tekrarları,
-- alan kuralları (ör. sıfır/negatif miktar, vadesi fatura tarihinden önce olan alacak),
+- ondalık ayırıcısı belirsiz sayılar (``1.234``) ve gün/ay sırasının nasıl yorumlandığı,
+- zorunlu sütunlarda boş değerler, birincil anahtar tekrarları ve birebir aynı satış satırları,
+- aynı ülke veya kategorinin farklı yazılmış biçimleri (``Almanya`` / ``ALMANYA``),
+- alan kuralları (ör. sıfır/negatif miktar, ileri tarihli fatura, ters yazılmış kur),
 - tablolar arası referanslar (ör. satışta olup müşteri ana verisinde olmayan müşteriler),
 - satış geçmişinin uzunluğu ve maliyet verisinin kapsamı.
 
@@ -15,12 +17,15 @@ Sonuç, ``export-intel validate-data`` komutuyla tablo halinde veya JSON olarak 
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+from datetime import date
 from pathlib import Path
 from typing import Any, Literal
 
 import pandas as pd
 
+from export_intel.data.filters import match_keys
 from export_intel.data.metrics import sales_with_costs
+from export_intel.data.parsing import TableFormatError, date_order, parse_numbers
 from export_intel.data.schema import REFERENCES, TABLES, TableSpec
 from export_intel.data.store import DataSchemaError, DataStore, normalize_table
 
@@ -31,6 +36,19 @@ TableState = Literal["ok", "missing", "invalid"]
 MIN_HISTORY_MONTHS = 24
 EXAMPLE_LIMIT = 5
 SEVERITY_ORDER = {"error": 0, "warning": 1, "info": 2}
+
+#: Gruplama ve filtrelerde kullanılan, yazım farkları denetlenen metin sütunları.
+LABEL_COLUMNS = ("country", "destination_country", "product_category", "region", "channel", "segment")
+
+#: Kurun yönünü (1 birim döviz = X USD) denetlemek için geniş tutulmuş makul aralıklar.
+PLAUSIBLE_RATES = {
+    "EUR": (0.5, 2.0),
+    "GBP": (0.7, 2.5),
+    "CHF": (0.5, 2.5),
+    "TRY": (0.0, 1.0),
+    "CNY": (0.05, 0.5),
+    "JPY": (0.0, 0.1),
+}
 
 
 @dataclass
@@ -133,6 +151,31 @@ def _column_checks(spec: TableSpec, raw: pd.DataFrame, frame: pd.DataFrame) -> l
                 )
             )
 
+    for column in spec.date_columns:
+        if column in raw.columns and (order := date_order(raw[column])):
+            issues.append(
+                ValidationIssue("info", spec.name, f"'{column}' sütunundaki yılı sonda yazılmış tarihler {order} okundu.")
+            )
+    numeric = [column for column in spec.numeric_columns if column in raw.columns]
+    for column, parsed in parse_numbers(raw, numeric).items():
+        count = int(parsed.unclear.sum())
+        if not count:
+            continue
+        examples = [
+            f"{text} → {value:g}"
+            for text, value in zip(raw.loc[parsed.unclear, column], parsed.values[parsed.unclear])
+        ]
+        issues.append(
+            ValidationIssue(
+                "warning",
+                spec.name,
+                f"'{column}' sütununda {count} değerin binlik mi ondalık mı yazıldığı belirsiz; ondalık ayırıcı "
+                f"'{parsed.decimal}' varsayıldı. Yanlışsa dosyayı binlik ayırıcı olmadan dışa aktarın.",
+                count=count,
+                examples=list(dict.fromkeys(examples))[:EXAMPLE_LIMIT],
+            )
+        )
+
     for column in spec.required_columns:
         # Yalnızca dosyada zaten boş olan hücreler sayılır; okunamayan değerler yukarıda raporlandı.
         empty = int((~_present(raw[column])).sum())
@@ -168,6 +211,29 @@ def _key_checks(spec: TableSpec, frame: pd.DataFrame) -> list[ValidationIssue]:
     ]
 
 
+def _label_checks(spec: TableSpec, frame: pd.DataFrame) -> list[ValidationIssue]:
+    """Yalnızca büyük/küçük harf, i/ı veya boşlukla ayrılan adlar ayrı gruplar oluşturur ve toplamları böler."""
+    issues: list[ValidationIssue] = []
+    for column in LABEL_COLUMNS:
+        if column not in frame.columns:
+            continue
+        names = frame[column].dropna().astype(str).drop_duplicates()
+        spellings = names.groupby(match_keys(names)).agg(list)
+        variants = [" / ".join(repr(name) for name in group) for group in spellings if len(group) > 1]
+        if variants:
+            issues.append(
+                ValidationIssue(
+                    "warning",
+                    spec.name,
+                    f"'{column}' sütununda {len(variants)} değer birden fazla biçimde yazılmış; raporlarda ayrı "
+                    "gruplar olarak görünür.",
+                    count=len(variants),
+                    examples=variants[:EXAMPLE_LIMIT],
+                )
+            )
+    return issues
+
+
 def _rule(
     frame: pd.DataFrame,
     table: str,
@@ -184,7 +250,7 @@ def _rule(
     return [ValidationIssue(severity, table, message.format(count=count), count=count, examples=examples)]
 
 
-def _value_checks(name: str, frame: pd.DataFrame) -> list[ValidationIssue]:
+def _value_checks(name: str, frame: pd.DataFrame, today: pd.Timestamp) -> list[ValidationIssue]:
     issues: list[ValidationIssue] = []
     columns = set(frame.columns)
     if name == "sales":
@@ -199,10 +265,30 @@ def _value_checks(name: str, frame: pd.DataFrame) -> list[ValidationIssue]:
             "{count} satış satırında net tutar negatif (iade/kredi notu olarak değerlendirilir).",
             "invoice_id",
         )
+        issues += _rule(
+            frame, name, frame.duplicated(), "warning",
+            "{count} satış satırı başka bir satırın birebir aynısı (mükerrer dışa aktarım olabilir); toplamları "
+            "şişirir.",
+            "invoice_id",
+        )
+        issues += _rule(
+            frame, name, frame["invoice_date"] >= today + pd.Timedelta(days=1), "warning",
+            "{count} satış satırının fatura tarihi gelecekte; dönem sonu ve tahminler bu tarihe göre kayar.",
+            "invoice_id",
+        )
     elif name == "fx_rates":
         issues += _rule(
             frame, name, frame["rate_to_usd"] <= 0, "error",
             "{count} kur kaydında rate_to_usd sıfır veya negatif.", "currency",
+        )
+        codes = frame["currency"].astype(str).str.strip().str.upper()
+        low = codes.map({code: limits[0] for code, limits in PLAUSIBLE_RATES.items()})
+        high = codes.map({code: limits[1] for code, limits in PLAUSIBLE_RATES.items()})
+        issues += _rule(
+            frame, name, (frame["rate_to_usd"] > 0) & ((frame["rate_to_usd"] < low) | (frame["rate_to_usd"] > high)),
+            "warning",
+            "{count} kur kaydı beklenen aralığın dışında; kur ters yazılmış olabilir (beklenen: 1 birim döviz = X USD).",
+            "currency",
         )
     elif name == "receivables":
         issues += _rule(
@@ -214,6 +300,17 @@ def _value_checks(name: str, frame: pd.DataFrame) -> list[ValidationIssue]:
                 frame, name, frame["paid_amount_usd"] > frame["amount_usd"] * 1.01, "info",
                 "{count} alacakta tahsil edilen tutar fatura tutarını aşıyor.", "invoice_id",
             )
+            if "paid_date" in columns:
+                issues += _rule(
+                    frame, name, frame["paid_date"].isna() & (frame["paid_amount_usd"] > 0), "info",
+                    "{count} alacakta tahsil edilen tutar var ama tahsilat tarihi yok; tutar açık bakiyeden düşülür.",
+                    "invoice_id",
+                )
+                issues += _rule(
+                    frame, name, frame["paid_date"].notna() & (frame["paid_amount_usd"] == 0), "warning",
+                    "{count} alacakta tahsilat tarihi var ama tahsil edilen tutar 0; bu faturalar açık sayılır.",
+                    "invoice_id",
+                )
     elif name == "shipments":
         if "delivery_date" in columns:
             issues += _rule(
@@ -230,8 +327,8 @@ def _value_checks(name: str, frame: pd.DataFrame) -> list[ValidationIssue]:
         )
     elif name == "product_costs":
         issues += _rule(
-            frame, name, frame["unit_cost_usd"] < 0, "warning",
-            "{count} maliyet kaydında birim maliyet negatif.", "product_id",
+            frame, name, frame["unit_cost_usd"] <= 0, "warning",
+            "{count} maliyet kaydında birim maliyet sıfır veya negatif.", "product_id",
         )
     elif name == "inventory":
         issues += _rule(
@@ -353,8 +450,9 @@ def _sales_checks(report: ValidationReport, store: DataStore, loaded: dict[str, 
 # ---------------------------------------------------------------------------
 
 
-def validate_data(data_dir: str | Path) -> ValidationReport:
+def validate_data(data_dir: str | Path, *, today: date | None = None) -> ValidationReport:
     """Veri dizinindeki tüm tabloları denetler ve bir ``ValidationReport`` döndürür."""
+    current_day = pd.Timestamp(today or date.today())
     store = DataStore(Path(data_dir).expanduser())
     report = ValidationReport(data_dir=str(store.data_dir), tables=[], issues=[])
     loaded: dict[str, pd.DataFrame] = {}
@@ -378,7 +476,7 @@ def validate_data(data_dir: str | Path) -> ValidationReport:
         try:
             raw = store.read_raw(name)
             frame = normalize_table(raw, spec, source=path)
-        except DataSchemaError as exc:
+        except (DataSchemaError, TableFormatError) as exc:
             report.tables.append(TableCheck(name, spec.description, "invalid", str(path)))
             report.issues.append(ValidationIssue("error", name, str(exc)))
             continue
@@ -396,7 +494,8 @@ def validate_data(data_dir: str | Path) -> ValidationReport:
             continue
         report.issues += _column_checks(spec, raw, frame)
         report.issues += _key_checks(spec, frame)
-        report.issues += _value_checks(name, frame)
+        report.issues += _label_checks(spec, frame)
+        report.issues += _value_checks(name, frame, current_day)
 
     if missing_optional and store.data_dir.is_dir():
         report.issues.append(

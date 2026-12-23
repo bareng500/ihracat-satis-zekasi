@@ -18,8 +18,9 @@ from typing import Any
 
 import pandas as pd
 
-from export_intel.data.filters import apply_sales_filters, as_list, filter_dates, filter_values
+from export_intel.data.filters import apply_sales_filters, as_list, collect_filter_notes, filter_dates, filter_values
 from export_intel.data.metrics import margin_table, open_receivables, pct_change, sales_with_costs
+from export_intel.data.periods import past_dates
 from export_intel.data.store import DataStore
 
 __all__ = ["KPI", "KPISnapshot", "compute_kpis", "resolve_period"]
@@ -139,7 +140,7 @@ def resolve_period(
         return start, end
     if not 1 <= months <= 120:
         raise ValueError("Ay sayısı 1 ile 120 arasında olmalıdır.")
-    last = sales["invoice_date"].max()
+    last = past_dates(sales["invoice_date"]).max()
     if pd.isna(last):
         raise ValueError("Seçilen filtrelerle tarihli satış bulunamadı.")
     end = last.normalize()
@@ -307,10 +308,11 @@ def compute_kpis(
     """
     store = data if isinstance(data, DataStore) else DataStore(Path(data))
     country_list, category_list = as_list(countries), as_list(product_categories)
-    all_sales = apply_sales_filters(store.sales(), countries=country_list, product_categories=category_list)
+    with collect_filter_notes() as unmatched:
+        all_sales = apply_sales_filters(store.sales(), countries=country_list, product_categories=category_list)
     all_sales = all_sales[all_sales["invoice_date"].notna()]
     if all_sales.empty:
-        raise ValueError("Seçilen filtrelerle satış bulunamadı.")
+        raise ValueError(" ".join(["Seçilen filtrelerle satış bulunamadı.", *unmatched]))
 
     start, end = resolve_period(all_sales, start_date, end_date, months)
     previous_start, previous_end = start - pd.DateOffset(years=1), end - pd.DateOffset(years=1)
@@ -326,6 +328,7 @@ def compute_kpis(
         filters={"countries": country_list, "product_categories": category_list},
     )
     notes = snapshot.notes
+    notes.extend(unmatched)
     data_start = all_sales["invoice_date"].min()
     has_previous = bool(data_start <= previous_end)
     if current.empty:

@@ -681,6 +681,149 @@ def test_abc_xyz_classification(make_store) -> None:
         analytics.classify_abc_xyz(a_threshold_pct=95, b_threshold_pct=80)
 
 
+def _monthly_sales(product: str, start: str, months: int, country: str = "Almanya") -> list[dict]:
+    """Her ayın 5'i, 15'i ve 25'inde 100 USD satış."""
+    rows = []
+    for period in pd.period_range(start, periods=months, freq="M"):
+        for day in (5, 15, 25):
+            rows.append(_sale(f"{product}-{period}-{day}", f"{period}-{day:02d}", "C1", product, 10, 100.0, country=country))
+    return rows
+
+
+def test_forecast_ignores_the_unfinished_month(make_store) -> None:
+    sales = [*_monthly_sales("P1", "2024-01", 26), _sale("son", "2026-03-04", "C1", "P1", 1, 10.0)]
+    make_store({"sales": sales})
+    result = analytics.forecast_sales(horizon=2)
+    row = unwrap(result)[0]
+    assert row["last_actual_period"] == "2026-02"
+    assert [item["period"] for item in row["forecast"]] == ["2026-03", "2026-04"]
+    assert row["forecast"][0]["forecast"] == pytest.approx(300.0, rel=0.05)  # yarım ay tahmini aşağı çekmez
+    assert any("2026-03" in note and "tamamlanmadığı" in note for note in result["meta"]["notes"])
+
+    monthly = analytics.detect_anomalies("revenue_usd", level="monthly")
+    assert unwrap(monthly)["summary"] == {"evaluated_periods": 26, "anomalies": 0}
+
+
+def test_series_of_a_stopped_country_continues_with_zeros(make_store) -> None:
+    make_store({"sales": [*_monthly_sales("P1", "2025-01", 12), *_monthly_sales("P2", "2025-01", 6, country="Fransa")]})
+    data = unwrap(analytics.forecast_sales(horizon=1, group_by="country", group_values=["FRANSA", "Japan"]))
+    assert [row["group"] for row in data] == ["Fransa"]
+    assert data[0]["last_actual_period"] == "2025-12" and data[0]["history_periods"] == 12
+
+    series = unwrap(erp.get_sales_timeseries("month", countries=["Fransa"]))
+    assert [row["revenue_usd"] for row in series] == [300.0] * 6 + [0.0] * 6
+
+    # Ülke filtresi analiz tarihini geriye çekmez: müşteri 6 aydır sipariş vermiyor.
+    signals = crm.get_order_trend_signals(countries=["Fransa"])
+    assert signals["meta"]["as_of"] == "2025-12-25"
+    assert "Sipariş durdu" in unwrap(signals)["rows"][0]["flags"]
+
+
+def test_customer_tools_without_dated_sales(make_store) -> None:
+    make_store({"sales": [_sale("I1", "tarih yok", "C1", "P1", 1, 1.0)]})
+    for tool in (crm.get_rfm_metrics, crm.get_order_trend_signals, crm.get_cohort_retention):
+        with pytest.raises(ValueError, match="geçerli fatura tarihi yok"):
+            tool()
+
+
+def test_market_share_year_and_partial_coverage(make_store) -> None:
+    market_rows = [
+        {"year": year, "country": "ALMANYA", "product_category": "Vana", "market_size_usd": 1000.0}
+        for year in (2024, 2025, 2027)
+    ]
+    make_store(
+        {
+            "sales": _monthly_sales("P1", "2025-01", 6),
+            "products": [{"product_id": "P1", "product_name": "Vana", "product_category": "vana"}],
+            "market_data": market_rows,
+        }
+    )
+    result = market.get_market_share_estimate()
+    assert result["meta"]["year"] == 2025  # 2027 tahmin yılının satışı yok
+    assert unwrap(result)[0]["market_share_pct"] == pytest.approx(180.0)
+    assert any("yalnızca 2025-01-05 → 2025-06-25" in note for note in result["meta"]["notes"])
+    empty = market.get_market_share_estimate(year=2024)
+    assert any("satış verisi yok" in note for note in empty["meta"]["notes"])
+
+
+def test_budget_matches_spelling_and_notes_incomplete_months(make_store) -> None:
+    make_store(
+        {
+            "sales": [*_monthly_sales("P1", "2026-01", 2), _sale("son", "2026-03-03", "C1", "P1", 1, 10.0)],
+            "budget": [
+                {"period": f"2026-{month:02d}", "country": "ALMANYA", "target_revenue_usd": 300.0} for month in (1, 2, 3, 4)
+            ],
+        }
+    )
+    result = finance.get_budget_vs_actual("2026-01-01", "2026-04-30", group_by=["country"])
+    rows = unwrap(result)["rows"]
+    assert len(rows) == 1 and rows[0]["country"] == "Almanya"
+    assert any("2026-03, 2026-04" in note for note in result["meta"]["notes"])
+    complete = finance.get_budget_vs_actual("2026-01-01", "2026-02-28")
+    assert "notes" not in complete["meta"]
+
+
+def test_receivable_tools_share_the_same_rules(make_store) -> None:
+    row = {"customer_id": "C1", "invoice_date": "2026-01-01", "due_date": "2026-02-01", "amount_usd": 100.0}
+    make_store(
+        {
+            "sales": [_sale("I1", "2026-01-01", "C1", "P1", 1, 100.0)],
+            "receivables": [
+                {"invoice_id": "I1", **row, "paid_date": "2026-02-03", "paid_amount_usd": None},  # tamamı ödenmiş
+                {"invoice_id": "I2", **row, "paid_date": None, "paid_amount_usd": 25.0},
+                {"invoice_id": "I3", **row, "due_date": None, "paid_date": None, "paid_amount_usd": None},
+            ],
+        }
+    )
+    aging = unwrap(finance.get_receivables_aging())
+    assert aging["totals_by_bucket"]["total_open_usd"] == pytest.approx(175.0)
+    assert aging["totals_by_bucket"]["Vade tarihi yok"] == pytest.approx(100.0)
+    # Müşteri ana verisinde olmayan müşteri de satırlarda görünür.
+    assert aging["rows"][0]["customer_id"] == "C1" and aging["rows"][0]["total_open_usd"] == pytest.approx(175.0)
+    assert unwrap(crm.get_customer_profile("C1"))["open_receivables_usd"] == pytest.approx(175.0)
+    exposure = unwrap(fx.get_currency_exposure())
+    assert exposure["open_receivables_by_currency"] == [{"currency": "USD", "open_usd": 175.0}]
+
+
+def test_unknown_customer_profile_is_explained(make_store) -> None:
+    make_store({"sales": [_sale("I1", "2026-01-01", "C1", "P1", 1, 100.0)]})
+    assert any("C404" in note for note in crm.get_customer_profile("C404")["meta"]["notes"])
+
+
+def test_products_missing_from_the_last_snapshot_are_out_of_stock(make_store) -> None:
+    make_store(
+        {
+            "sales": [_sale("I1", "2026-03-15", "C1", "P1", 90, 900.0)],
+            "inventory": [
+                {"snapshot_date": "2026-02-28", "product_id": "P1", "warehouse": "A", "on_hand_qty": 50},
+                {"snapshot_date": "2026-02-28", "product_id": "P2", "warehouse": "A", "on_hand_qty": 70},
+                {"snapshot_date": "2026-03-31", "product_id": "P1", "warehouse": "A", "on_hand_qty": 20},
+                {"snapshot_date": "2026-02-28", "product_id": "P3", "warehouse": "B", "on_hand_qty": 5},
+            ],
+        }
+    )
+    result = inventory.get_inventory_levels()
+    assert {row["product_id"]: row["on_hand_qty"] for row in unwrap(result)} == {"P1": 20, "P3": 5}
+    assert any("1 ürün-depo kaydı" in note for note in result["meta"]["notes"])
+
+
+def test_volatility_is_annualized_by_observation_frequency(make_store) -> None:
+    rates = [1.0, 1.1, 1.0, 1.1, 1.0, 1.1]
+    days = pd.date_range("2026-01-31", periods=6, freq="ME")
+    make_store(
+        {
+            "sales": [_sale("I1", "2026-01-01", "C1", "P1", 1, 1.0)],
+            "fx_rates": [
+                {"date": day.date().isoformat(), "currency": "EUR", "rate_to_usd": rate} for day, rate in zip(days, rates)
+            ],
+        }
+    )
+    deviation = pd.Series(rates).pct_change().dropna().std()
+    row = unwrap(fx.get_fx_volatility())[0]
+    # Aylık kurda √12 civarı; günlük kabul edilseydi √252 ile çarpılırdı.
+    assert row["annualized_volatility_pct"] == pytest.approx(deviation * 12**0.5 * 100, rel=0.03)
+
+
 def test_missing_table_raises_clear_error(make_store) -> None:
     make_store({"sales": [_sale("I1", "2026-01-01", "C1", "P1", 1, 1.0)]})
     with pytest.raises(LookupError, match="shipments"):

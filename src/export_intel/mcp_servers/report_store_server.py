@@ -7,7 +7,7 @@ Orkestratör her çalıştırmayı ``<reports_dir>/<run_id>/`` altına yazar:
 import json
 from pathlib import Path
 
-from export_intel.mcp_servers._common import ExportMCPServer, envelope, reports_dir, run_server
+from export_intel.mcp_servers._common import ExportMCPServer, envelope, match_key, reports_dir, run_server
 from export_intel.reporting.archive import is_safe_name, list_runs, read_report_text, run_directories
 
 mcp = ExportMCPServer(
@@ -72,7 +72,7 @@ def list_reports(limit: int = 20, kind: str | None = None, workflow: str | None 
         items.append(item)
         if len(items) >= limit:
             break
-    return envelope(items, reports_dir=str(reports_dir()))
+    return envelope(items)
 
 
 @mcp.tool()
@@ -125,7 +125,7 @@ def search_reports(keyword: str, limit: int = 10) -> dict:
     if not MIN_KEYWORD_LENGTH <= len(keyword) <= MAX_KEYWORD_LENGTH:
         raise ValueError(f"Anahtar kelime {MIN_KEYWORD_LENGTH}-{MAX_KEYWORD_LENGTH} karakter olmalıdır.")
     limit = _clamp(limit, MAX_SEARCH_LIMIT)
-    needle = keyword.casefold()
+    needle = match_key(keyword)
     matches = []
     for run in run_directories(reports_dir()):
         files = [run / "summary.md", *sorted((run / "agents").glob("*.md"))]
@@ -137,7 +137,7 @@ def search_reports(keyword: str, limit: int = 10) -> dict:
             except (OSError, ValueError):
                 continue
             for index, line in enumerate(lines):
-                if needle in line.casefold():
+                if needle in match_key(line):
                     context = "\n".join(lines[max(0, index - 1) : index + 2])
                     matches.append({"run_id": run.name, "file": file.name, "line": index + 1, "context": context})
                     if len(matches) >= limit:

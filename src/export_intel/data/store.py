@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from export_intel.data.parsing import TableFormatError, parse_numbers, read_csv, to_datetimes, to_period_strings
 from export_intel.data.schema import TABLES, TableSpec
 from export_intel.privacy import PrivacyPolicy
 
@@ -25,36 +26,18 @@ class DataSchemaError(ValueError):
     """Tabloda zorunlu sütunlar eksik olduğunda fırlatılır."""
 
 
-def to_datetimes(values: pd.Series) -> pd.Series:
-    """Tarih sütununu ``datetime64`` türüne çevirir; okunamayan değerler NaT olur.
-
-    pandas biçimi ilk satırdan çıkardığı için ``2026-01-31`` ile ``2026-01-31 18:00`` gibi aynı sütunda karışık
-    yazılmış değerlerin bir kısmı sessizce boş kalabiliyordu. Önce tüm ISO 8601 yazımları (saatli/saatsiz) okunur,
-    kalan değerler pandas'ın biçim çıkarımıyla ikinci kez denenir.
-    """
-    if pd.api.types.is_datetime64_any_dtype(values):
-        return values
-    parsed = pd.to_datetime(values, errors="coerce", format="ISO8601")
-    retry = parsed.isna() & values.notna()
-    if retry.any():
-        fallback = pd.to_datetime(values.where(retry), errors="coerce")
-        parsed = parsed.fillna(fallback)
-    return parsed
-
-
-def to_period_strings(values: pd.Series) -> pd.Series:
-    """Dönem değerlerini ``YYYY-AA`` metnine çevirir; okunamayan değerler boş (NaN) olur.
-
-    ``2026-01``, ``2026-01-01`` ve Excel tarih hücreleri aynı sütunda karışık olarak bulunabilir.
-    """
-    parsed = pd.to_datetime(values.astype(str).str.strip(), errors="coerce", format="mixed")
-    return parsed.dt.to_period("M").astype(str).where(parsed.notna(), np.nan)
+def _id_text(values: pd.Series) -> pd.Series:
+    """Kimlik sütununu metne çevirir; ondalıklı saklanmış tam sayılar (``1001.0``) ``1001`` olarak yazılır."""
+    if pd.api.types.is_float_dtype(values) and (values.dropna() % 1 == 0).all():
+        values = values.astype("Int64")
+    return values.astype("string").str.strip().astype(object)
 
 
 def normalize_table(frame: pd.DataFrame, spec: TableSpec, *, source: Path | None = None) -> pd.DataFrame:
     """Zorunlu sütunları denetler; tarih, dönem, kimlik ve sayı sütunlarını standart türlere çevirir.
 
-    Okunamayan tarih ve sayılar boş değere (NaT/NaN) dönüşür. Girdi çerçevesi değiştirilmez.
+    Okunamayan tarih ve sayılar boş değere (NaT/NaN) dönüşür. Girdi çerçevesi değiştirilmez. Yazım kuralları için
+    ``export_intel.data.parsing`` modülüne bakın.
     """
     missing = [column for column in spec.required_columns if column not in frame.columns]
     if missing:
@@ -70,10 +53,10 @@ def normalize_table(frame: pd.DataFrame, spec: TableSpec, *, source: Path | None
             frame[column] = to_period_strings(frame[column])
     for column in spec.id_columns:
         if column in frame.columns:
-            frame[column] = frame[column].astype("string").str.strip().astype(object)
-    for column in spec.numeric_columns:
-        if column in frame.columns:
-            frame[column] = pd.to_numeric(frame[column], errors="coerce")
+            frame[column] = _id_text(frame[column])
+    numeric = [column for column in spec.numeric_columns if column in frame.columns]
+    for column, parsed in parse_numbers(frame, numeric).items():
+        frame[column] = parsed.values
     return frame
 
 
@@ -107,7 +90,8 @@ class DataStore:
         return name in self._cache or self.path_for(name) is not None
 
     def available_tables(self) -> dict[str, str | None]:
-        return {name: (str(path) if (path := self.path_for(name)) else None) for name in TABLES}
+        """Tablo adı → dosya adı (dosya yoksa None). Yerel klasör yolu bilerek verilmez: yanıt Claude'a gider."""
+        return {name: (path.name if (path := self.path_for(name)) else None) for name in TABLES}
 
     # ------------------------------------------------------------------ okuma
 
@@ -149,28 +133,34 @@ class DataStore:
         path = self.path_for(name)
         if path is None:
             raise DataNotAvailableError(
-                f"'{name}' tablosu bulunamadı. Beklenen dosya: "
-                f"{self.data_dir / spec.file_stem}(.parquet|.csv|.xlsx)"
+                f"'{name}' tablosu veri dizininde bulunamadı. Beklenen dosya: {spec.file_stem}(.parquet|.csv|.xlsx)"
             )
 
         logger.info("Tablo yükleniyor: %s (%s)", name, path)
         # Kimlik/kod sütunları CSV ve Excel'den metin olarak okunur. Sayı olarak okunursa GTİP kodundaki
         # baştaki sıfır kaybolur ("080222" → "80222", "08" öneki "8" olup 84xx kodlarıyla da eşleşir) ve
         # boş hücre içeren sütunda kodlar ondalıklı olur ("1001" → "1001.0"), tablolar arası eşleşme bozulur.
-        id_dtypes = {column: str for column in spec.id_columns} or None
+        # CSV'de tarih ve sayılar da metin okunur; yazımlarını pandas'ın tahmini değil normalize_table yorumlar.
         if path.suffix == ".parquet":
             frame = pd.read_parquet(path)
         elif path.suffix == ".csv":
-            frame = pd.read_csv(path, encoding="utf-8-sig", low_memory=False, dtype=id_dtypes)
+            typed = {*spec.id_columns, *spec.date_columns, *spec.period_columns, *spec.numeric_columns}
+            frame = read_csv(path, known_columns=spec.schema_columns, text_columns=typed)
         else:
-            frame = pd.read_excel(path, dtype=id_dtypes)
+            with pd.ExcelFile(path) as workbook:
+                header = workbook.parse(nrows=0).columns
+                id_dtypes = {column: str for column in header if str(column).strip() in spec.id_columns}
+                frame = workbook.parse(dtype=id_dtypes or None)
 
         frame.columns = [str(column).strip() for column in frame.columns]
+        repeated = sorted({column for column in frame.columns[frame.columns.duplicated()] if column in spec.schema_columns})
+        if repeated:
+            raise TableFormatError(f"'{name}' tablosunda aynı sütun birden fazla kez var: {', '.join(repeated)}")
         return frame
 
     def _load(self, name: str) -> pd.DataFrame:
         spec = self._spec(name)
-        frame = normalize_table(self.read_raw(name), spec, source=self.path_for(name))
+        frame = normalize_table(self.read_raw(name), spec)
         if self.privacy.active:
             frame = self.privacy.apply(frame, protected=spec.schema_columns)
         return frame

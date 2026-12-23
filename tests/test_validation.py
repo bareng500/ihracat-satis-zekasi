@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import date
 
 import pandas as pd
 
@@ -120,6 +121,79 @@ def test_unreadable_required_column_is_error(tmp_path) -> None:
     report = validate_data(tmp_path)
     assert not report.ok
     assert any("invoice_date" in message for message in _messages(report, "error", "sales"))
+
+
+def _sale(invoice: str, day: str, **overrides) -> dict:
+    return {"invoice_id": invoice, "invoice_date": day, "customer_id": "C1", "product_id": "P1", "country": "Almanya",
+            "quantity": 1, "net_amount_usd": 10, **overrides}
+
+
+def test_interpretation_of_dates_and_numbers_is_reported(tmp_path) -> None:
+    (tmp_path / "sales.csv").write_text(
+        "invoice_id;invoice_date;customer_id;product_id;country;quantity;net_amount_usd\n"
+        "I1;05.03.2026;C1;P1;Almanya;1.500;2.000\n",
+        encoding="cp1254",
+    )
+    report = validate_data(tmp_path)
+    assert any("'invoice_date'" in message and "GG.AA.YYYY" in message for message in _messages(report, "info", "sales"))
+    unclear = next(issue for issue in report.warnings if "'quantity' sütununda 1 değerin binlik" in issue.message)
+    assert unclear.examples == ["1.500 → 1500"]
+
+
+def test_shifted_columns_are_reported_as_error(tmp_path) -> None:
+    (tmp_path / "sales.csv").write_text(
+        "invoice_id,invoice_date,customer_id,product_id,country,quantity,net_amount_usd\nI1,2026-01-05,C1,P1,Almanya,1,10,5\n",
+        encoding="utf-8",
+    )
+    report = validate_data(tmp_path)
+    assert not report.ok
+    assert any("fazla sütun" in message for message in _messages(report, "error", "sales"))
+
+
+def test_duplicate_rows_future_dates_and_spellings(tmp_path) -> None:
+    _write(
+        tmp_path,
+        "sales",
+        [
+            _sale("I1", "2026-01-05"),
+            _sale("I1", "2026-01-05"),
+            _sale("I2", "2026-01-06", country="ALMANYA "),
+            _sale("I3", "2026-08-01"),
+        ],
+    )
+    report = validate_data(tmp_path, today=date(2026, 2, 1))
+    warnings = " | ".join(_messages(report, "warning", "sales"))
+    assert "1 satış satırı başka bir satırın birebir aynısı" in warnings
+    assert "1 satış satırının fatura tarihi gelecekte" in warnings
+    assert "'country' sütununda 1 değer birden fazla biçimde yazılmış" in warnings
+    later = validate_data(tmp_path, today=date(2026, 8, 1))
+    assert not any("gelecekte" in message for message in _messages(later))
+
+
+def test_inverted_rates_and_payment_conflicts(tmp_path) -> None:
+    _write(tmp_path, "sales", [_sale("I1", "2026-01-05")])
+    _write(
+        tmp_path,
+        "fx_rates",
+        [
+            {"date": "2026-01-02", "currency": "TRY", "rate_to_usd": 42.5},
+            {"date": "2026-01-02", "currency": "EUR", "rate_to_usd": 1.1},
+        ],
+    )
+    receivable = {"customer_id": "C1", "invoice_date": "2026-01-05", "due_date": "2026-02-05", "amount_usd": 10}
+    _write(
+        tmp_path,
+        "receivables",
+        [
+            {"invoice_id": "I1", **receivable, "paid_date": "2026-02-01", "paid_amount_usd": 0},
+            {"invoice_id": "I2", **receivable, "paid_date": None, "paid_amount_usd": 5},
+        ],
+    )
+    report = validate_data(tmp_path)
+    rates = next(issue for issue in report.warnings if "kur ters yazılmış" in issue.message)
+    assert rates.examples == ["TRY"]
+    assert any("tahsil edilen tutar 0" in message for message in _messages(report, "warning", "receivables"))
+    assert any("tahsilat tarihi yok" in message for message in _messages(report, "info", "receivables"))
 
 
 def test_short_history_and_unrated_currency(tmp_path) -> None:

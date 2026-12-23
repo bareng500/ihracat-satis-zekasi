@@ -2,9 +2,22 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+import difflib
+import unicodedata
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Any
 
 import pandas as pd
+
+from export_intel.data.parsing import parse_date
+
+#: Eşleşmeyen filtre değerinin notunda gösterilecek en fazla seçenek sayısı.
+MAX_SUGGESTIONS = 25
+
+_DOTTED = str.maketrans({"İ": "i", "I": "i", "ı": "i", "\u0307": None})
+_filter_notes: ContextVar[list[str] | None] = ContextVar("export_intel_filter_notes", default=None)
 
 
 def as_list(values: Iterable[str] | str | None) -> list[str]:
@@ -16,6 +29,69 @@ def as_list(values: Iterable[str] | str | None) -> list[str]:
     return [str(item).strip() for item in values if str(item).strip()]
 
 
+# ---------------------------------------------------------------------------
+# Metin eşleştirme
+# ---------------------------------------------------------------------------
+
+
+def match_key(value: Any) -> str:
+    """Karşılaştırma anahtarı: büyük/küçük harf, Türkçe i/ı ve fazladan boşluk farkları yok sayılır.
+
+    ``str.casefold`` tek başına yetmez: ``İtalya`` ile ``italya`` / ``ITALYA``, ``Işık`` ile ``IŞIK`` eşleşmez.
+    """
+    text = unicodedata.normalize("NFC", str(value)).translate(_DOTTED)
+    return " ".join(text.casefold().split())
+
+
+def match_keys(values: pd.Series) -> pd.Series:
+    """Sütunun karşılaştırma anahtarları (boş hücreler boş metin olur)."""
+    filled = values.notna()
+    keys = {value: match_key(value) for value in pd.unique(values[filled])}
+    return values.map(keys).astype(object).where(filled, "")
+
+
+@contextmanager
+def collect_filter_notes() -> Iterator[list[str]]:
+    """Blok içinde uygulanan filtrelerde veriyle eşleşmeyen değerlerin notlarını toplar.
+
+    Araç yanıtı aksi halde yalnızca boş (ya da eksik) sonuç döner; model ``Germany`` yazdığında verideki adın
+    ``Almanya`` olduğunu anlayamaz ve "bu ülkede satış yok" sonucuna varabilir.
+    """
+    notes: list[str] = []
+    token = _filter_notes.set(notes)
+    try:
+        yield notes
+    finally:
+        _filter_notes.reset(token)
+
+
+def current_filter_notes() -> list[str]:
+    return list(_filter_notes.get() or [])
+
+
+def note_unmatched(column: str, unmatched: list[str], available: Iterable[Any]) -> None:
+    """Veride bulunmayan filtre değerlerini, varsa benzer veya geçerli değerlerle birlikte not eder."""
+    notes = _filter_notes.get()
+    if notes is None or not unmatched:
+        return
+    options = {match_key(value): str(value) for value in available if not pd.isna(value) and str(value).strip()}
+    if len(options) <= MAX_SUGGESTIONS:
+        listed, label = sorted(options.values()), "Verideki değerler"
+    else:
+        close = [key for value in unmatched for key in difflib.get_close_matches(match_key(value), options, n=5)]
+        listed, label = [options[key] for key in dict.fromkeys(close)], "Benzer değerler"
+    message = f"'{column}' filtresindeki şu değerler seçilen verilerde yok: {', '.join(unmatched)}."
+    if listed:
+        message += f" {label}: {', '.join(listed)}."
+    if message not in notes:
+        notes.append(message)
+
+
+# ---------------------------------------------------------------------------
+# Filtreler
+# ---------------------------------------------------------------------------
+
+
 def filter_dates(
     frame: pd.DataFrame, column: str, start: str | None = None, end: str | None = None
 ) -> pd.DataFrame:
@@ -23,18 +99,29 @@ def filter_dates(
     if column not in frame.columns:
         return frame
     if start:
-        frame = frame[frame[column] >= pd.Timestamp(start)]
+        frame = frame[frame[column] >= parse_date(start)]
     if end:
-        frame = frame[frame[column] < pd.Timestamp(end) + pd.Timedelta(days=1)]
+        frame = frame[frame[column] < parse_date(end, end=True).normalize() + pd.Timedelta(days=1)]
     return frame
 
 
-def filter_values(frame: pd.DataFrame, column: str, values: Iterable[str] | str | None) -> pd.DataFrame:
-    """Büyük/küçük harf duyarsız üyelik filtresi."""
-    wanted = {item.casefold() for item in as_list(values)}
+def _value_mask(frame: pd.DataFrame, column: str, values: Iterable[str] | str | None) -> pd.Series | None:
+    """İstenen değerlere uyan satırlar; uygulanacak filtre yoksa None. Eşleşmeyen değerler not edilir."""
+    wanted = {match_key(item): item for item in as_list(values)}
     if not wanted or column not in frame.columns:
-        return frame
-    return frame[frame[column].astype(str).str.casefold().isin(wanted)]
+        return None
+    keys = match_keys(frame[column])
+    # Tablo önceki bir filtreyle zaten boşaldıysa değerin veride olup olmadığı bilinemez.
+    if len(frame):
+        known = set(keys.unique())
+        note_unmatched(column, [item for key, item in wanted.items() if key not in known], frame[column].unique())
+    return keys.isin(list(wanted))
+
+
+def filter_values(frame: pd.DataFrame, column: str, values: Iterable[str] | str | None) -> pd.DataFrame:
+    """Büyük/küçük harf ve Türkçe i/ı duyarsız üyelik filtresi."""
+    mask = _value_mask(frame, column, values)
+    return frame if mask is None else frame[mask]
 
 
 def apply_sales_filters(
@@ -47,9 +134,16 @@ def apply_sales_filters(
     customer_ids: Iterable[str] | str | None = None,
     date_column: str = "invoice_date",
 ) -> pd.DataFrame:
-    frame = filter_dates(frame, date_column, start_date, end_date)
-    frame = filter_values(frame, "country", countries)
-    frame = filter_values(frame, "product_category", product_categories)
-    frame = filter_values(frame, "product_id", product_ids)
-    frame = filter_values(frame, "customer_id", customer_ids)
-    return frame
+    """Satış filtreleri. Her değer filtresi tablonun tamamına göre değerlendirilir; böylece "veride yok" notu,
+    değerin yalnızca seçilen tarihte veya ülkede satışı olmadığı durumda yazılmaz."""
+    selected = pd.Series(True, index=frame.index)
+    for column, values in (
+        ("country", countries),
+        ("product_category", product_categories),
+        ("product_id", product_ids),
+        ("customer_id", customer_ids),
+    ):
+        mask = _value_mask(frame, column, values)
+        if mask is not None:
+            selected &= mask
+    return filter_dates(frame[selected], date_column, start_date, end_date)

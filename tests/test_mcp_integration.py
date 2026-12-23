@@ -153,6 +153,8 @@ def test_stdio_servers_end_to_end(sample_dir: Path, tmp_path: Path) -> None:
             )
             listing = await mcp.call_tool("reports__list_reports", {})
             traversal = await mcp.call_tool("reports__get_report_summary", {"run_id": ".."})
+            unmatched = await mcp.call_tool("erp__get_sales_summary", {"countries": ["Germany"]})
+            matched = await mcp.call_tool("erp__get_sales_summary", {"countries": ["ALMANYA"]})
             bad_argument = await mcp.call_tool("erp__get_sales_summary", {"group_by": ["renk"]})
             return {
                 "connected": mcp.connected_servers,
@@ -162,6 +164,8 @@ def test_stdio_servers_end_to_end(sample_dir: Path, tmp_path: Path) -> None:
                 "summary": summary,
                 "listing": listing,
                 "traversal": traversal,
+                "unmatched": unmatched,
+                "matched": matched,
                 "bad_argument": bad_argument,
             }
 
@@ -176,6 +180,13 @@ def test_stdio_servers_end_to_end(sample_dir: Path, tmp_path: Path) -> None:
     coverage = json.loads(result["coverage"].text)
     assert set(coverage) == {"meta", "data"}
     assert not result["coverage"].is_error
+    assert coverage["data"]["available_tables"]["sales"] in {"sales.csv", "sales.parquet"}
+    assert str(sample_dir) not in result["coverage"].text  # yerel klasör yolu modele gönderilmez
+
+    # Veride olmayan filtre değeri notlarda açıklanır ve sonraki çağrıya taşınmaz.
+    assert "Almanya" in " ".join(json.loads(result["unmatched"].text)["meta"]["notes"])
+    matched = json.loads(result["matched"].text)
+    assert "notes" not in matched["meta"] and matched["data"][0]["revenue_usd"] > 0
 
     summary = json.loads(result["summary"].text)
     assert summary["data"], "örnek veride 2026 ilk yarısı satışları olmalı"

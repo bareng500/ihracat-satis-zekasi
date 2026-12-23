@@ -50,7 +50,8 @@ def test_list_reports(archive: Path) -> None:
     assert [item["run_id"] for item in data(reports.list_reports(kind="question"))] == [NEW]
     assert [item["run_id"] for item in data(reports.list_reports(workflow="monthly_review"))] == [OLD]
     assert len(data(reports.list_reports(limit=1))) == 1
-    assert reports.list_reports()["meta"]["reports_dir"] == str(archive)
+    # Yerel klasör yolu (kullanıcı adını içerebilir) modele gönderilmez.
+    assert str(archive) not in json.dumps(reports.list_reports())
 
 
 def test_list_reports_on_missing_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

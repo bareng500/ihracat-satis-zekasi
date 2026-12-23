@@ -12,6 +12,8 @@ from export_intel.mcp_servers._common import (
     as_list,
     envelope,
     filter_values,
+    match_key,
+    match_keys,
     records,
     run_server,
     safe_ratio,
@@ -136,10 +138,10 @@ def get_export_incentives(keyword: str | None = None, category: str | None = Non
     if category and "category" in incentives.columns:
         incentives = filter_values(incentives, "category", [category])
     if keyword:
-        needle = keyword.casefold()
+        needle = match_key(keyword)
         text_columns = [c for c in ("program_name", "description", "eligibility", "benefit", "provider") if c in incentives.columns]
-        haystack = incentives[text_columns].astype(str).agg(" ".join, axis=1).str.casefold()
-        incentives = incentives[haystack.str.contains(needle, regex=False)]
+        haystack = incentives[text_columns].fillna("").astype(str).agg(" ".join, axis=1).map(match_key)
+        incentives = incentives[haystack.map(lambda text: needle in text).astype(bool)]
     return envelope(records(incentives, limit), total_rows=len(incentives))
 
 
@@ -157,13 +159,11 @@ def get_tariff_exposure(
     sales = apply_sales_filters(data_store.sales(), start_date, end_date, countries)
     if "hs_code" not in sales.columns:
         raise ValueError("Satış verisinde ürün HS kodu bulunamadı (ürün kataloğunda 'hs_code' gerekli).")
-    sales = sales.assign(hs6=_hs6(sales["hs_code"]), country_key=sales["country"].astype(str).str.casefold())
+    sales = sales.assign(hs6=_hs6(sales["hs_code"]), country_key=match_keys(sales["country"]))
     flows = sales.groupby(["country", "country_key", "hs6"]).agg(revenue_usd=("net_amount_usd", "sum")).reset_index()
 
     tariffs = data_store.table("tariffs")
-    tariffs = tariffs.assign(
-        hs6=_hs6(tariffs["hs_code"]), country_key=tariffs["destination_country"].astype(str).str.casefold()
-    )
+    tariffs = tariffs.assign(hs6=_hs6(tariffs["hs_code"]), country_key=match_keys(tariffs["destination_country"]))
     rate_columns = ["mfn_rate_pct"] + (["preferential_rate_pct"] if "preferential_rate_pct" in tariffs.columns else [])
     rates = tariffs.groupby(["country_key", "hs6"])[rate_columns].min().reset_index()
     merged = flows.merge(rates, on=["country_key", "hs6"], how="left")

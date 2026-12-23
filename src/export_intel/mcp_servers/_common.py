@@ -17,8 +17,20 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 
 from export_intel.config import PRIVACY_FLAGS
-from export_intel.data.filters import apply_sales_filters, as_list, filter_dates, filter_values
+from export_intel.data.filters import (
+    apply_sales_filters,
+    as_list,
+    collect_filter_notes,
+    current_filter_notes,
+    filter_dates,
+    filter_values,
+    match_key,
+    match_keys,
+    note_unmatched,
+)
 from export_intel.data.metrics import margin_table, pct_change, safe_ratio, sales_with_costs, summarize_sales
+from export_intel.data.parsing import parse_date
+from export_intel.data.periods import PeriodWindow, complete_periods, past_dates
 from export_intel.data.store import DataStore, configure_store, get_store
 from export_intel.privacy import PrivacyPolicy
 from export_intel.security import MIN_TOKEN_LENGTH
@@ -29,14 +41,21 @@ __all__ = [
     "PERIOD_FREQUENCIES",
     "SALES_DIMENSIONS",
     "ExportMCPServer",
+    "PeriodWindow",
     "add_period",
     "apply_sales_filters",
     "as_list",
     "clean",
+    "complete_periods",
     "envelope",
     "filter_dates",
     "filter_values",
     "margin_table",
+    "match_key",
+    "match_keys",
+    "note_unmatched",
+    "parse_date",
+    "past_dates",
     "pct_change",
     "records",
     "reports_dir",
@@ -87,16 +106,19 @@ class ExportMCPServer(MCPServer):
     ``Error executing tool <ad>`` görür. Araçlarımızdaki ``ValueError`` / ``LookupError`` mesajları ise modelin
     parametresini düzeltmesi için yazılmış yönlendirmelerdir (ör. geçerli gruplama seçenekleri). Bu sınıf bu
     hataları beklenen hata (``ToolError``) olarak iletir; diğer beklenmeyen hataların ayrıntısı sunucuda kalır.
+
+    Her çağrıda, veriyle eşleşmeyen filtre değerleri toplanır ve ``envelope`` bunları yanıtın notlarına ekler.
     """
 
     async def call_tool(self, name: str, arguments: dict[str, Any], context: Context | None = None) -> Any:
-        try:
-            return await super().call_tool(name, arguments, context)
-        except UnexpectedToolError as exc:
-            cause = exc.__cause__
-            if isinstance(cause, ANTICIPATED_ERRORS):
-                raise ToolError(f"{exc}: {cause}") from cause
-            raise
+        with collect_filter_notes():
+            try:
+                return await super().call_tool(name, arguments, context)
+            except UnexpectedToolError as exc:
+                cause = exc.__cause__
+                if isinstance(cause, ANTICIPATED_ERRORS):
+                    raise ToolError(f"{exc}: {cause}") from cause
+                raise
 
 
 # ---------------------------------------------------------------------------
@@ -237,8 +259,8 @@ def envelope(data: Any, *, total_rows: int | None = None, notes: list[str] | Non
         header["returned_rows"] = len(data)
         if total_rows is not None and total_rows > len(data):
             header["truncated"] = True
-    if notes:
-        header["notes"] = notes
+    if all_notes := [*(notes or []), *current_filter_notes()]:
+        header["notes"] = all_notes
     return clean({"meta": header, "data": data})
 
 

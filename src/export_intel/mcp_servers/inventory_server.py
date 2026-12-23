@@ -8,6 +8,7 @@ from export_intel.mcp_servers._common import (
     ExportMCPServer,
     envelope,
     filter_values,
+    parse_date,
     records,
     run_server,
     safe_ratio,
@@ -23,17 +24,36 @@ mcp = ExportMCPServer(
 )
 
 
-def _latest_snapshot(as_of_date: str | None) -> tuple[pd.DataFrame, pd.Timestamp]:
+def _latest_snapshot(as_of_date: str | None) -> tuple[pd.DataFrame, pd.Timestamp, list[str]]:
+    """Her deponun ``as_of`` tarihindeki son stok görüntüsü.
+
+    Görüntüler tam sayılır: deponun son görüntüsünde yer almayan ürün o depoda stoksuzdur. Ürünün daha eski bir
+    görüntüdeki miktarı kullanılsaydı tükenmiş ürünler stokta görünürdü.
+    """
     inventory = store().table("inventory")
-    as_of = pd.Timestamp(as_of_date) if as_of_date else inventory["snapshot_date"].max()
-    inventory = inventory[inventory["snapshot_date"] <= as_of]
+    as_of = parse_date(as_of_date, end=True) if as_of_date else inventory["snapshot_date"].max()
+    if pd.isna(as_of):
+        raise ValueError("Stok tablosunda geçerli görüntü tarihi yok.")
+    inventory = inventory[inventory["snapshot_date"] < as_of.normalize() + pd.Timedelta(days=1)]
     if inventory.empty:
-        return inventory, as_of
-    keys = ["product_id", "warehouse"] if "warehouse" in inventory.columns else ["product_id"]
-    latest = inventory.sort_values("snapshot_date").groupby(keys, dropna=False).tail(1).copy()
+        return inventory, as_of, []
+    dates = inventory["snapshot_date"].dt.normalize()
+    if "warehouse" in inventory.columns:
+        warehouse = inventory["warehouse"].fillna("").astype(str)
+        latest_date = dates.groupby(warehouse).transform("max")
+        keys = inventory["product_id"].astype(str) + "\0" + warehouse
+    else:
+        latest_date = pd.Series(dates.max(), index=inventory.index)
+        keys = inventory["product_id"].astype(str)
+    latest = inventory[dates == latest_date].copy()
     reserved = latest["reserved_qty"].fillna(0) if "reserved_qty" in latest.columns else 0
     latest["available_qty"] = latest["on_hand_qty"].fillna(0) - reserved
-    return latest, as_of
+
+    notes = []
+    dropped = keys.nunique() - keys.loc[latest.index].nunique()
+    if dropped:
+        notes.append(f"{dropped} ürün-depo kaydı deponun son stok görüntüsünde yok; bu ürünler stoksuz kabul edildi.")
+    return latest, as_of, notes
 
 
 def _product_labels(frame: pd.DataFrame) -> pd.DataFrame:
@@ -71,11 +91,11 @@ def get_inventory_levels(
 ) -> dict:
     """Belirtilen tarihteki (veya öncesindeki en son) stok anlık görüntüsü: depo bazında eldeki,
     rezerve, kullanılabilir ve yoldaki miktar, yeniden sipariş noktası ve emniyet stoğu."""
-    latest, as_of = _latest_snapshot(as_of_date)
+    latest, as_of, notes = _latest_snapshot(as_of_date)
     latest = filter_values(latest, "product_id", product_ids)
     latest = filter_values(latest, "warehouse", warehouses)
     latest = _product_labels(latest).sort_values("available_qty", ascending=False)
-    return envelope(records(latest, limit), total_rows=len(latest), as_of=as_of)
+    return envelope(records(latest, limit), total_rows=len(latest), as_of=as_of, notes=notes)
 
 
 @mcp.tool()
@@ -88,7 +108,7 @@ def get_stock_coverage(
     """Ürün bazında stok gün sayısı: (kullanılabilir + yoldaki stok) / son N günün ortalama günlük satış
     miktarı. Durum sınıfları: Kritik (<15 gün), Düşük (15-30), Normal (30-120), Fazla stok (>120),
     Satış yok. Ayrıca durum bazında özet döner."""
-    latest, as_of = _latest_snapshot(as_of_date)
+    latest, as_of, notes = _latest_snapshot(as_of_date)
     if latest.empty:
         return envelope({"summary": [], "rows": []}, total_rows=0, as_of=as_of)
 
@@ -115,6 +135,7 @@ def get_stock_coverage(
     return envelope(
         {"summary": records(summary, None), "rows": records(stock, limit)},
         total_rows=len(stock),
+        notes=notes,
         as_of=as_of,
         lookback_days=lookback_days,
     )
@@ -124,7 +145,7 @@ def get_stock_coverage(
 def get_reorder_alerts(as_of_date: str | None = None, lookback_days: int = 90, limit: int = 200) -> dict:
     """Kullanılabilir stoğu yeniden sipariş noktasının veya emniyet stoğunun altına düşen ürün-depo
     kombinasyonlarını, tahmini stok gün sayısıyla birlikte listeler."""
-    latest, as_of = _latest_snapshot(as_of_date)
+    latest, as_of, notes = _latest_snapshot(as_of_date)
     if latest.empty:
         return envelope([], total_rows=0, as_of=as_of)
     conditions = pd.Series(False, index=latest.index)
@@ -139,7 +160,7 @@ def get_reorder_alerts(as_of_date: str | None = None, lookback_days: int = 90, l
     if "safety_stock" in alerts.columns:
         alerts["below_safety_stock"] = alerts["available_qty"] < alerts["safety_stock"]
     alerts = _product_labels(alerts).sort_values("days_of_cover", na_position="last")
-    return envelope(records(alerts, limit), total_rows=len(alerts), as_of=as_of)
+    return envelope(records(alerts, limit), total_rows=len(alerts), as_of=as_of, notes=notes)
 
 
 @mcp.tool()
@@ -153,9 +174,9 @@ def get_production_capacity(
     oranları (%). Dönemler YYYY-MM biçimindedir. Ürün bazında özet ve dönem detayı döner."""
     capacity = store().table("production_capacity")
     if start_period:
-        capacity = capacity[capacity["period"] >= start_period]
+        capacity = capacity[capacity["period"] >= str(parse_date(start_period).to_period("M"))]
     if end_period:
-        capacity = capacity[capacity["period"] <= end_period]
+        capacity = capacity[capacity["period"] <= str(parse_date(end_period, end=True).to_period("M"))]
     capacity = filter_values(capacity, "product_id", product_ids).copy()
     if capacity.empty:
         return envelope({"by_product": [], "detail": []}, total_rows=0)
